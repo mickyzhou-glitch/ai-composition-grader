@@ -632,8 +632,8 @@ export class CompositionReviewAdapter {
     const { client, model, baseUrl } = await roleClient(this.settings, this.clientFactory, "content");
     const isDeepSeek = new URL(baseUrl).hostname === "api.deepseek.com";
     const isGemini = isGeminiBaseUrl(baseUrl);
-    const initialMaxTokens = isGemini ? GEMINI_CONTENT_MAX_TOKENS : CONTENT_RETRY_MAX_TOKENS;
-    const truncationRetryMaxTokens = isGemini
+    let initialMaxTokens = isGemini ? GEMINI_CONTENT_MAX_TOKENS : CONTENT_RETRY_MAX_TOKENS;
+    let truncationRetryMaxTokens = isGemini
       ? GEMINI_CONTENT_TRUNCATION_RETRY_MAX_TOKENS
       : CONTENT_TRUNCATION_RETRY_MAX_TOKENS;
     const requestOptions = {
@@ -780,7 +780,19 @@ export class CompositionReviewAdapter {
         current = repaired;
       }
     };
-    const first = await completionJsonWithFinish(client, { ...requestOptions, messages });
+    let first: { content: string; truncated: boolean };
+    try {
+      first = await completionJsonWithFinish(client, { ...requestOptions, messages });
+    } catch (error) {
+      if (isGemini && initialMaxTokens > CONTENT_RETRY_MAX_TOKENS && error instanceof AiAdapterError && error.upstreamStatus === 400) {
+        initialMaxTokens = CONTENT_RETRY_MAX_TOKENS;
+        truncationRetryMaxTokens = CONTENT_TRUNCATION_RETRY_MAX_TOKENS;
+        requestOptions.max_tokens = initialMaxTokens;
+        first = await completionJsonWithFinish(client, { ...requestOptions, messages });
+      } else {
+        throw error;
+      }
+    }
     let content = first.content;
     if (first.truncated) {
       // 输出被截断：非 DeepSeek 尝试调高到 16384；若上游 400（不支持 >8192）或本身为 DeepSeek，

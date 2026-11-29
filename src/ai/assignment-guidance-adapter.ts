@@ -86,7 +86,7 @@ export class AssignmentGuidanceAdapter {
       content = completion.choices[0]?.message.content ?? "";
     } catch (error) {
       if (error instanceof AiAdapterError) throw error;
-      const described = describeUpstreamAiError(error);
+      const described = describeUpstreamAiError(error, settings.apiKey);
       throw new AiAdapterError("AI_REQUEST_FAILED", described.message, 502, described.upstreamStatus, described.upstreamCode);
     }
     try {

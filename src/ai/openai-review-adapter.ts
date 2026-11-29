@@ -569,6 +569,7 @@ function validateEnvelope(
 async function completionContent(
   client: OpenAICompatibleClient,
   request: unknown,
+  literalSecret?: string,
 ): Promise<string> {
   try {
     const completion = await client.chat.completions.create(request);
@@ -576,9 +577,30 @@ async function completionContent(
     return content ?? "";
   } catch (error) {
     if (error instanceof AiAdapterError) throw error;
-    const { upstreamStatus, upstreamCode, message } = describeUpstreamAiError(error);
+    const { upstreamStatus, upstreamCode, message } = describeUpstreamAiError(error, literalSecret);
     throw new AiAdapterError("AI_REQUEST_FAILED", message, 502, upstreamStatus, upstreamCode);
   }
+}
+
+function wrapClientWithSecretRedaction(
+  client: OpenAICompatibleClient,
+  literalSecret: string,
+): OpenAICompatibleClient {
+  return {
+    chat: {
+      completions: {
+        async create(request: unknown) {
+          try {
+            return await client.chat.completions.create(request);
+          } catch (error) {
+            if (error instanceof AiAdapterError) throw error;
+            const { upstreamStatus, upstreamCode, message } = describeUpstreamAiError(error, literalSecret);
+            throw new AiAdapterError("AI_REQUEST_FAILED", message, 502, upstreamStatus, upstreamCode);
+          }
+        },
+      },
+    },
+  };
 }
 
 export class OpenAIReviewAdapter {
@@ -588,10 +610,12 @@ export class OpenAIReviewAdapter {
     private readonly settings: AiSettingsSource,
     options: OpenAIReviewAdapterOptions = {},
   ) {
-    this.clientFactory = options.clientFactory ?? ((clientOptions) => defaultClientFactory({
+    const rawFactory = options.clientFactory ?? ((clientOptions) => defaultClientFactory({
       ...clientOptions,
       ...(options.dangerouslyAllowBrowser ? { dangerouslyAllowBrowser: true } : {}),
     }));
+    this.clientFactory = (clientOptions) =>
+      wrapClientWithSecretRedaction(rawFactory(clientOptions), clientOptions.apiKey);
   }
 
   async analyze(input: AnalyzeCompositionInput): Promise<AiReviewEnvelope> {
@@ -928,12 +952,12 @@ export async function testOpenAIConnection(
   input: TestConnectionInput,
   clientFactory: OpenAIClientFactory = defaultClientFactory,
 ): Promise<void> {
-  const client = clientFactory({
+  const client = wrapClientWithSecretRedaction(clientFactory({
     apiKey: input.apiKey,
     baseURL: input.baseUrl,
     timeout: timeoutForBaseUrl(input.baseUrl),
     maxRetries: AI_MAX_RETRIES,
-  });
+  }), input.apiKey);
   const isGemini = isGeminiBaseUrl(input.baseUrl);
   const messages = [{ role: "user", content: "只回复 OK" }];
   let content: string;

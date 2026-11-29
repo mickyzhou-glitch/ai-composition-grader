@@ -1106,6 +1106,15 @@ describe("CompositionReviewAdapter", () => {
 
     expect((harness.create.mock.calls[0][0] as { max_tokens?: number }).max_tokens).toBe(32768);
     expect((harness.create.mock.calls[1][0] as { max_tokens?: number }).max_tokens).toBe(65536);
+
+    const legacyGemini = setup({ baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" });
+    legacyGemini.create
+      .mockRejectedValueOnce(Object.assign(new Error("max_tokens must be <= 8192"), { status: 400 }))
+      .mockResolvedValueOnce(completion(validResult) as never);
+    await expect(legacyGemini.adapter.analyzeText({ config, paragraphs, studentName: "小艾" }))
+      .resolves.toMatchObject({ annotationAnchors: validResult.annotationAnchors });
+    expect((legacyGemini.create.mock.calls[0][0] as { max_tokens?: number }).max_tokens).toBe(32768);
+    expect((legacyGemini.create.mock.calls[1][0] as { max_tokens?: number }).max_tokens).toBe(8192);
   });
 
   it("把原文、姓名和教师意见都标记为数据并以原文事实为准", async () => {

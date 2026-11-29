@@ -58,7 +58,7 @@ function readString(value: unknown): string {
 }
 
 /** Best-effort upstream body for logs and analysis_jobs.message, with secrets removed. */
-export function describeUpstreamAiError(error: unknown): {
+export function describeUpstreamAiError(error: unknown, literalSecret?: string): {
   upstreamStatus?: number;
   upstreamCode?: string;
   message: string;
@@ -66,7 +66,7 @@ export function describeUpstreamAiError(error: unknown): {
   const record = typeof error === "object" && error !== null ? error as Record<string, unknown> : null;
   const upstreamStatus = typeof record?.status === "number" ? record.status : undefined;
   const rawUpstreamCode = readString(record?.code) || readString(record?.type);
-  const upstreamCode = isSafeProviderErrorCode(rawUpstreamCode) ? rawUpstreamCode : undefined;
+  const upstreamCode = isSafeProviderErrorCode(rawUpstreamCode, literalSecret) ? rawUpstreamCode : undefined;
 
   let detail = "";
   const nested = record?.error;
@@ -78,7 +78,7 @@ export function describeUpstreamAiError(error: unknown): {
   if (!detail) detail = readString(record?.message);
   if (!detail && typeof error === "string") detail = error;
 
-  detail = redactAiSecrets(detail).replace(/\s+/gu, " ").trim();
+  detail = redactAiSecrets(detail, literalSecret).replace(/\s+/gu, " ").trim();
   if (detail.length > UPSTREAM_DETAIL_LIMIT) detail = `${detail.slice(0, UPSTREAM_DETAIL_LIMIT)}…`;
 
   const base = "AI 服务请求失败";

@@ -33,15 +33,30 @@ export async function roleClient(
       400,
     );
   }
+  const rawClient = clientFactory({
+    apiKey: settings.apiKey,
+    baseURL: settings.baseUrl,
+    timeout: timeoutForBaseUrl(settings.baseUrl),
+    maxRetries: AI_MAX_RETRIES,
+  });
   return {
     model: settings.model,
     baseUrl: settings.baseUrl,
-    client: clientFactory({
-      apiKey: settings.apiKey,
-      baseURL: settings.baseUrl,
-      timeout: timeoutForBaseUrl(settings.baseUrl),
-      maxRetries: AI_MAX_RETRIES,
-    }),
+    client: {
+      chat: {
+        completions: {
+          async create(request: unknown) {
+            try {
+              return await rawClient.chat.completions.create(request);
+            } catch (error) {
+              if (error instanceof AiAdapterError) throw error;
+              const { upstreamStatus, upstreamCode, message } = describeUpstreamAiError(error, settings.apiKey);
+              throw new AiAdapterError("AI_REQUEST_FAILED", message, 502, upstreamStatus, upstreamCode, { cause: error });
+            }
+          },
+        },
+      },
+    },
   };
 }
 

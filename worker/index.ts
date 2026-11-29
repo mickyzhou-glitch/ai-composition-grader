@@ -27,7 +27,7 @@ import { ANALYSIS_JOB_METADATA_PREFIX } from "../src/jobs/analysis-job-metadata"
 import { sanitizeAnalysisDetail } from "../src/jobs/public-analysis-failure";
 import { loadInlineAiImageUrls } from "../src/cloudflare/ai-inline-image";
 import { aiRequestHeaders } from "../src/cloudflare/ai-request-headers";
-import { createWorkerOpenAIClient, upstreamErrorDetail } from "../src/cloudflare/worker-openai-client";
+import { createWorkerOpenAIClient, readBoundedJson, upstreamErrorDetail } from "../src/cloudflare/worker-openai-client";
 import { D1ImageWriter } from "../src/cloudflare/d1-image-writer";
 import { D1SecurityEvents } from "../src/cloudflare/d1-admin-accounts";
 import { handleWorkerAdmin } from "../src/cloudflare/worker-admin-routes";
@@ -256,12 +256,18 @@ async function configuredApiKey(env: WorkerEnv, encryptedApiKey: string | null, 
 }
 
 const AI_CONNECTION_TEST_TIMEOUT_MS = 30_000;
+const MAX_CONNECTION_TEST_ERROR_BYTES = 16_384;
 
 class AiConnectionTestError extends Error {
   constructor(readonly detail?: string) {
     super("AI_CONNECTION_FAILED");
     this.name = "AiConnectionTestError";
   }
+}
+
+function isGeminiParamCompatibilityError(payload: unknown): boolean {
+  const detail = upstreamErrorDetail(payload, 300) ?? "";
+  return /reasoning_effort|thinking|max_completion_tokens|unknown name/iu.test(detail);
 }
 
 async function testAiConnection(input: { baseUrl: string; model: string; apiKey: string; role: "vision" | "content" }): Promise<void> {
@@ -276,38 +282,76 @@ async function testAiConnection(input: { baseUrl: string; model: string; apiKey:
     { type: "image_url", image_url: { url: visionProbe } },
     { type: "text", text: "请确认你能读取图片，只回复 OK" },
   ] }] : [{ role: "user", content: "请只回复 OK" }];
-  const sendProbe = (includeGeminiLowEffort: boolean) => fetch(`${input.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: aiRequestHeaders(input.baseUrl, input.apiKey),
-    body: JSON.stringify({
-      model: input.model,
-      messages,
-      ...(isDeepSeek ? { thinking: { type: "disabled" } } : {}),
-      ...(isGemini && includeGeminiLowEffort ? { reasoning_effort: "low" } : {}),
-      ...(isGemini
-        ? { max_completion_tokens: 1024 }
-        : isMiMo
-          ? { max_completion_tokens: 256 }
-          : { max_tokens: 64 }),
-    }),
-    signal: AbortSignal.timeout(AI_CONNECTION_TEST_TIMEOUT_MS),
-  });
+  const deadline = Date.now() + AI_CONNECTION_TEST_TIMEOUT_MS;
+  const sendProbe = async (options: { includeGeminiLowEffort: boolean; geminiTokenCap: number; useMaxTokensForGemini?: boolean }): Promise<Response> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new AiConnectionTestError("连接测试超时（超过 30 秒未响应）");
+    try {
+      return await fetch(`${input.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: aiRequestHeaders(input.baseUrl, input.apiKey),
+        body: JSON.stringify({
+          model: input.model,
+          messages,
+          ...(isDeepSeek ? { thinking: { type: "disabled" } } : {}),
+          ...(isGemini && options.includeGeminiLowEffort ? { reasoning_effort: "low" } : {}),
+          ...(isGemini
+            ? (options.useMaxTokensForGemini
+              ? { max_tokens: options.geminiTokenCap }
+              : { max_completion_tokens: options.geminiTokenCap })
+            : isMiMo
+              ? { max_completion_tokens: 256 }
+              : { max_tokens: 64 }),
+        }),
+        signal: AbortSignal.timeout(remaining),
+      });
+    } catch (error) {
+      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+        throw new AiConnectionTestError("连接测试超时（超过 30 秒未响应）");
+      }
+      throw error;
+    }
+  };
 
-  let response = await sendProbe(true);
-  if (!response.ok && isGemini && response.status === 400) {
-    await response.body?.cancel().catch(() => undefined);
-    response = await sendProbe(false);
+  let usedCompatFallback = false;
+  let response = await sendProbe({ includeGeminiLowEffort: true, geminiTokenCap: 1024 });
+  let errorPayload: unknown;
+  if (!response.ok) {
+    errorPayload = await readBoundedJson(response, MAX_CONNECTION_TEST_ERROR_BYTES);
+    if (isGemini && response.status === 400 && isGeminiParamCompatibilityError(errorPayload)) {
+      usedCompatFallback = true;
+      errorPayload = undefined;
+      response = await sendProbe({ includeGeminiLowEffort: false, geminiTokenCap: 1024, useMaxTokensForGemini: true });
+      if (!response.ok) {
+        errorPayload = await readBoundedJson(response, MAX_CONNECTION_TEST_ERROR_BYTES);
+      }
+    }
   }
   if (!response.ok) {
-    let payload: unknown;
-    try { payload = await response.json(); } catch { payload = undefined; }
-    const detail = upstreamErrorDetail(payload, 140, input.apiKey);
+    const detail = upstreamErrorDetail(errorPayload, 140, input.apiKey);
     throw new AiConnectionTestError(detail ? `HTTP ${response.status}：${detail}` : `HTTP ${response.status}`);
   }
-  const payload = await response.json() as {
-    choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }>;
-  };
-  const firstChoice = payload.choices?.[0];
+  type ProbeChoice = { message?: { content?: unknown }; finish_reason?: unknown };
+  let payload = await response.json() as { choices?: ProbeChoice[] };
+  let firstChoice = payload.choices?.[0];
+  if (
+    isGemini
+    && firstChoice?.finish_reason === "length"
+    && (typeof firstChoice.message?.content !== "string" || !firstChoice.message.content.trim())
+  ) {
+    const retryResponse = await sendProbe({
+      includeGeminiLowEffort: !usedCompatFallback,
+      geminiTokenCap: 4096,
+      useMaxTokensForGemini: usedCompatFallback,
+    });
+    if (!retryResponse.ok) {
+      const retryErrorPayload = await readBoundedJson(retryResponse, MAX_CONNECTION_TEST_ERROR_BYTES);
+      const detail = upstreamErrorDetail(retryErrorPayload, 140, input.apiKey);
+      throw new AiConnectionTestError(detail ? `HTTP ${retryResponse.status}：${detail}` : `HTTP ${retryResponse.status}`);
+    }
+    payload = await retryResponse.json() as { choices?: ProbeChoice[] };
+    firstChoice = payload.choices?.[0];
+  }
   if (typeof firstChoice?.message?.content !== "string" || !firstChoice.message.content.trim()) {
     throw new AiConnectionTestError(
       firstChoice?.finish_reason === "length" ? "输出被长度上限截断，未生成可见回复" : "上游返回了空回复",

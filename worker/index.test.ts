@@ -541,6 +541,15 @@ describe("Cloudflare Worker", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({
         choices: [{ message: { content: "OK" } }],
       }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        choices: [{ message: { content: null }, finish_reason: "length" }],
+      }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
+      }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify([{
+        error: { code: 400, message: "API key not valid", status: "INVALID_ARGUMENT" },
+      }]), { status: 400, headers: { "content-type": "application/json" } }))
       .mockResolvedValueOnce(new Response(JSON.stringify([{
         error: {
           code: 429,
@@ -587,7 +596,37 @@ describe("Cloudflare Worker", () => {
     expect(fallback.status).toBe(200);
     const retryBody = JSON.parse((upstream.mock.calls[2]?.[1] as RequestInit).body as string);
     expect(retryBody).not.toHaveProperty("reasoning_effort");
-    expect(retryBody.max_completion_tokens).toBeGreaterThanOrEqual(512);
+    expect(retryBody.max_tokens).toBeGreaterThanOrEqual(512);
+
+    const expandedBudget = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content/test", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-zuowen_session=session-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-4-carbon",
+      }),
+    }), env);
+    expect(expandedBudget.status).toBe(200);
+    const raisedBody = JSON.parse((upstream.mock.calls[4]?.[1] as RequestInit).body as string);
+    expect(raisedBody.max_completion_tokens).toBe(4096);
+
+    const invalidKey400 = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content/test", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-zuowen_session=session-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-4-carbon",
+      }),
+    }), env);
+    expect(invalidKey400.status).toBe(502);
+    // 非推理参数兼容类的 400（如密钥无效）直接返回，不额外重发第二次请求
+    expect(upstream).toHaveBeenCalledTimes(6);
 
     const failed = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content/test", {
       method: "POST",

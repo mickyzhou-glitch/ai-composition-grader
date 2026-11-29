@@ -20,7 +20,43 @@ export function safeProviderCode(payload: unknown, literalSecret?: string): stri
   return isSafeProviderErrorCode(value, literalSecret) ? value : undefined;
 }
 
+const MAX_ERROR_BODY_BYTES = 65_536;
+
+export async function readBoundedJson(response: Response, maxBytes = MAX_ERROR_BODY_BYTES): Promise<unknown> {
+  if (!response.body) return undefined;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return undefined;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(merged));
+  } catch {
+    return undefined;
+  }
+}
+
 async function responsePayload(response: Response): Promise<unknown> {
+  if (!response.ok) return readBoundedJson(response);
   try { return await response.json(); } catch { return undefined; }
 }
 

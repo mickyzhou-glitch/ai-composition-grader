@@ -152,6 +152,15 @@ describe("createWorkerOpenAIClient", () => {
       code: undefined,
       error: { message: "Invalid credential [密钥]" },
     });
+
+    fetchMock.mockResolvedValueOnce(new Response("x".repeat(80_000), {
+      status: 502,
+      headers: { "content-type": "text/html" },
+    }));
+    await expect(customClient.chat.completions.create({ model: "gemini-4-carbon", messages: [] })).rejects.toMatchObject({
+      status: 502,
+      code: undefined,
+    });
     vi.unstubAllGlobals();
   });
 });
