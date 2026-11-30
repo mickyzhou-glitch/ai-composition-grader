@@ -97,6 +97,8 @@ function describeSecurityEvent(event: AdminSecurityEventView): string {
       return `强制下线会话（${Number(event.metadata.revokedCount ?? 0)} 个）${by}`;
     case "login_unlocked":
       return `解除登录频率锁定${by}`;
+    case "failed_reviews_retried":
+      return `重批失败作文（${Number(event.metadata.queuedCount ?? 0)} 篇）${by}`;
     default:
       return event.eventType;
   }
@@ -402,6 +404,40 @@ export default function AdminAccountsPage() {
         method: "POST",
       });
       setNotice(`已解除「${account.username}」的登录频率锁定`);
+      await refreshOverview();
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setActionBusyKey(null);
+    }
+  }
+
+  async function retryAccountFailedReviews(account: AdminAccountView) {
+    if (!window.confirm(`确认将「${account.username}」当前待重批失败的 ${account.usage.failedCount} 篇作文重新提交 AI 批改队列？`)) {
+      return;
+    }
+    setActionBusyKey(`retry-${account.id}`);
+    setError("");
+    setNotice("");
+    try {
+      const result = await apiFetch<{
+        queuedCount: number;
+        contentOnlyCount: number;
+        fullCount: number;
+        remainingFailedCount: number;
+      }>(`/api/admin/accounts/${encodeURIComponent(account.id)}/retry-failed`, {
+        method: "POST",
+      });
+      if (result.queuedCount === 0) {
+        setNotice(`「${account.username}」暂无可重新入队的失败作文`);
+      } else {
+        const detailParts = [
+          result.contentOnlyCount > 0 ? `${result.contentOnlyCount} 篇复用识图直跑批改` : null,
+          result.fullCount > 0 ? `${result.fullCount} 篇完整识图` : null,
+          result.remainingFailedCount > 0 ? `剩余 ${result.remainingFailedCount} 篇可再次点击继续入队` : null,
+        ].filter(Boolean);
+        setNotice(`已为「${account.username}」入队重批 ${result.queuedCount} 篇作文${detailParts.length ? `（${detailParts.join("，")}）` : ""}`);
+      }
       await refreshOverview();
     } catch (caught) {
       setError(errorMessage(caught));
@@ -747,6 +783,19 @@ export default function AdminAccountsPage() {
                     </div>
 
                     <div className="admin-account-actions">
+                      {account.enabled && account.usage.failedCount > 0 ? (
+                        <AsyncButton
+                          className="button button--primary"
+                          type="button"
+                          busy={actionBusyKey === `retry-${account.id}`}
+                          busyLabel="入队中…"
+                          disabled={actionBusyKey !== null}
+                          onClick={() => void retryAccountFailedReviews(account)}
+                        >
+                          重批失败 ({account.usage.failedCount})
+                        </AsyncButton>
+                      ) : null}
+
                       {account.rateLimited ? (
                         <AsyncButton
                           className="button button--quiet"

@@ -218,4 +218,34 @@ describe("管理员账号与活跃监控页", () => {
     expect(typeof sentBody.salt).toBe("string");
     expect(typeof sentBody.verifier).toBe("string");
   });
+
+  it("当账号存在待重批失败作文时支持管理员一键发起批量重批", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const overviewWithFailed = {
+      ...sampleOverview,
+      accounts: sampleOverview.accounts.map((item) =>
+        item.id === "teacher-1"
+          ? { ...item, usage: { ...item.usage, failedCount: 3 } }
+          : item,
+      ),
+    };
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => jsonResponse({ ok: true, data: overviewWithFailed }))
+      .mockImplementationOnce(() => jsonResponse({
+        ok: true,
+        data: { queuedCount: 3, contentOnlyCount: 2, fullCount: 1, remainingFailedCount: 0 },
+      }))
+      .mockImplementationOnce(() => jsonResponse({ ok: true, data: sampleOverview }));
+
+    const user = userEvent.setup();
+    render(<AdminAccountsPage />);
+
+    const retryBtn = await screen.findByRole("button", { name: "重批失败 (3)" });
+    await user.click(retryBtn);
+
+    expect(await screen.findByText(/已为「teacher_wang」入队重批 3 篇作文/u)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith("/api/admin/accounts/teacher-1/retry-failed", expect.objectContaining({
+      method: "POST",
+    }));
+  });
 });

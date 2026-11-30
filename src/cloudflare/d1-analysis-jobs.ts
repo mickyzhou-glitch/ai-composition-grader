@@ -16,6 +16,8 @@ export const MAX_CLOUD_ANALYSIS_RUN_MS = 16 * 60_000;
 // Only recover queued jobs that have been waiting far past normal batch latency
 // (e.g. a dropped or never-dispatched queue message).
 export const MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS = 2 * 60 * 60_000;
+export const PENDING_QUEUE_DISPATCH_CODE = "QUEUE_PENDING";
+const QUEUE_SEND_BATCH_MAX = 100;
 
 const stages = new Set(["queued", "reading_images", "saving_ocr", "generating_review", "mapping_annotations", "validating_result", "saving_result"]);
 const statuses = new Set(["queued", "running", "succeeded", "failed", "canceled"]);
@@ -110,8 +112,10 @@ export class D1AnalysisJobs {
     ownerId: string,
     reviewId: string,
     input?: unknown,
+    internalOptions?: { pendingQueueDispatch?: boolean },
   ): Promise<{ job: unknown; newlyQueued: boolean }> {
     const options = normalizeEnqueueInput(input);
+    const initialErrorCode = internalOptions?.pendingQueueDispatch ? PENDING_QUEUE_DISPATCH_CODE : null;
     const guidance = options.teacherGuidance;
     const mode = options.mode;
     const existing = await this.active(ownerId, reviewId);
@@ -177,14 +181,14 @@ export class D1AnalysisJobs {
             lease_expires_at, progress_stage, error_code, message,
             teacher_guidance, created_at, started_at, finished_at
           )
-          SELECT ?, ?, ?, ?, 'queued', 0, ?, NULL, 'queued', NULL, NULL, ?, ?, NULL, NULL
+          SELECT ?, ?, ?, ?, 'queued', 0, ?, NULL, 'queued', ?, NULL, ?, ?, NULL, NULL
           WHERE EXISTS (
             SELECT 1 FROM reviews
             WHERE id = ? AND owner_id = ? AND deleting_at IS NULL
               AND revision = ? AND analysis_run_id = ? AND status = 'analyzing'
           )
         `).bind(
-          id, reviewId, ownerId, mode, now, storedGuidance, now,
+          id, reviewId, ownerId, mode, now, initialErrorCode, storedGuidance, now,
           reviewId, ownerId, review.revision, id,
         ),
       ]);
@@ -252,6 +256,56 @@ export class D1AnalysisJobs {
       row = await query.first<JobRow>();
     }
     return row ? view(row) : null;
+  }
+
+  async markPendingQueueDispatch(jobIds: readonly string[]): Promise<void> {
+    if (jobIds.length === 0) return;
+    await this.database.batch(
+      jobIds.map((id) =>
+        this.database.prepare(
+          "UPDATE analysis_jobs SET error_code = ? WHERE id = ? AND status = 'queued'",
+        ).bind(PENDING_QUEUE_DISPATCH_CODE, id),
+      ),
+    );
+  }
+
+  async dispatchPendingQueue(
+    queue: { sendBatch(messages: Array<{ body: { jobId: string } }>): Promise<unknown> },
+    limit = 50,
+  ): Promise<number> {
+    const { results = [] } = await this.database.prepare(`
+      SELECT id FROM analysis_jobs
+      WHERE status = 'queued' AND error_code = ?
+      ORDER BY created_at ASC, id ASC
+      LIMIT ?
+    `).bind(PENDING_QUEUE_DISPATCH_CODE, limit).all<{ id: string }>();
+    if (results.length === 0) return 0;
+
+    const outcomes = await this.database.batch(
+      results.map(({ id }) =>
+        this.database.prepare(`
+          UPDATE analysis_jobs SET error_code = NULL
+          WHERE id = ? AND status = 'queued' AND error_code = ?
+        `).bind(id, PENDING_QUEUE_DISPATCH_CODE),
+      ),
+    );
+    const claimedIds = results
+      .filter((_, index) => (outcomes[index]?.meta.changes ?? 0) === 1)
+      .map(({ id }) => id);
+    if (claimedIds.length === 0) return 0;
+
+    let sent = 0;
+    for (let offset = 0; offset < claimedIds.length; offset += QUEUE_SEND_BATCH_MAX) {
+      const chunk = claimedIds.slice(offset, offset + QUEUE_SEND_BATCH_MAX);
+      try {
+        await queue.sendBatch(chunk.map((jobId) => ({ body: { jobId } })));
+        sent += chunk.length;
+      } catch (error) {
+        await this.markPendingQueueDispatch(claimedIds.slice(offset));
+        throw error;
+      }
+    }
+    return sent;
   }
 
   private async byId(ownerId: string, id: string): Promise<unknown> {

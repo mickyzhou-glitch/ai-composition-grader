@@ -478,6 +478,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
       user,
       database: env.DB,
       proofEncryptionKey: env.AUTH_PROOF_ENCRYPTION_KEY,
+      queue: env.ANALYSIS_QUEUE,
     });
     if (adminResponse) return adminResponse;
     const settingsEndpoint = url.pathname === "/api/settings"
@@ -1236,7 +1237,21 @@ const worker = {
     return response;
   },
   async scheduled(controller: ScheduledController, env: WorkerEnv): Promise<void> {
-    const recovered = await new D1AnalysisJobs(env.DB).recoverExpired();
+    const jobs = new D1AnalysisJobs(env.DB);
+    if (env.ANALYSIS_QUEUE) {
+      try {
+        const dispatched = await jobs.dispatchPendingQueue(env.ANALYSIS_QUEUE);
+        if (dispatched > 0) {
+          console.info(JSON.stringify({ event: "analysis_pending_queue_dispatched", dispatched }));
+        }
+      } catch (error) {
+        console.warn(JSON.stringify({
+          event: "analysis_pending_queue_dispatch_failed",
+          error: error instanceof Error ? error.message : String(error),
+        }));
+      }
+    }
+    const recovered = await jobs.recoverExpired();
     if (recovered > 0) {
       console.info(JSON.stringify({
         event: "analysis_timeout_recovery",

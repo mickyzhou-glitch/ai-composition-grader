@@ -35,6 +35,7 @@ export async function handleWorkerAdmin(
     user: AuthenticatedUser | null;
     database: D1Database;
     proofEncryptionKey: string;
+    queue?: { sendBatch(messages: Array<{ body: { jobId: string } }>): Promise<unknown> };
   },
 ): Promise<Response | null> {
   const url = new URL(request.url);
@@ -146,6 +147,17 @@ export async function handleWorkerAdmin(
       const result = await accounts.unlockLoginRateLimit({
         actor: input.user,
         targetUserId,
+      });
+      return Response.json({ ok: true, data: result }, { headers: { "cache-control": "no-store" } });
+    }
+
+    const retryFailedMatch = /^\/api\/admin\/accounts\/([^/]+)\/retry-failed$/u.exec(url.pathname);
+    if (retryFailedMatch && request.method === "POST") {
+      const targetUserId = decodeURIComponent(retryFailedMatch[1]);
+      const result = await accounts.retryFailedReviews({
+        actor: input.user,
+        targetUserId,
+        queue: input.queue,
       });
       return Response.json({ ok: true, data: result }, { headers: { "cache-control": "no-store" } });
     }

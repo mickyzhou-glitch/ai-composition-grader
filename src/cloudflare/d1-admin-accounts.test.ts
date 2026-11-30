@@ -286,4 +286,120 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       sqlite.close();
     }
   });
+
+  it("retries failed reviews (reusing valid v2 OCR checkpoints as content_only, falling back to QUEUE_PENDING for scheduled dispatch)", async () => {
+    const { D1AnalysisJobs, PENDING_QUEUE_DISPATCH_CODE } = await import("./d1-analysis-jobs");
+    const sqlite = migratedDatabase();
+    try {
+      sqlite.prepare("DELETE FROM users").run();
+      const db = d1Shim(sqlite);
+      sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES ('admin-1', 'micky', '!proof-only', 'admin', 0, NULL, ?, ?),
+               ('teacher-1', 'teacher01', '!proof-only', 'admin', 0, NULL, ?, ?)
+      `).run(NOW_MS, NOW_MS, NOW_MS, NOW_MS);
+
+      const validOcr = JSON.stringify({
+        version: 2,
+        ocrRevision: 1,
+        sourceRevision: 1,
+        editedAt: null,
+        pages: [{
+          pageIndex: 0,
+          text: "第一自然段。",
+          readable: true,
+          warnings: [],
+          blocks: [{ text: "第一自然段。", x: 0.1, y: 0.1, width: 0.8, height: 0.2 }],
+        }],
+        paragraphs: [{
+          id: "paragraph-1",
+          paragraphIndex: 0,
+          text: "第一自然段。",
+          segments: [{ pageIndex: 0, text: "第一自然段。", x: 0.1, y: 0.1, width: 0.8, height: 0.2 }],
+        }],
+      });
+      const cfg = JSON.stringify({
+        title: "春天的风",
+        grade: "六年级",
+        targetCharacters: 600,
+        writingRequirements: "真情实感",
+        structureRequirements: "三段式",
+        scoringFocus: "细节描写",
+      });
+
+      sqlite.prepare(`
+        INSERT INTO reviews (id, owner_id, status, student_name, config, revision, image_revision, ocr_checkpoint, created_at, updated_at)
+        VALUES ('rev-ocr', 'teacher-1', 'failed', '张同学', ?, 1, 1, ?, ?, ?),
+               ('rev-no-ocr', 'teacher-1', 'failed', '李同学', ?, 1, 1, NULL, ?, ?)
+      `).run(cfg, validOcr, NOW_MS - 10_000, NOW_MS - 5_000, cfg, NOW_MS - 9_000, NOW_MS - 4_000);
+
+      for (const revId of ["rev-ocr", "rev-no-ocr"]) {
+        sqlite.prepare(`
+          INSERT INTO review_images (
+            review_id, page_index, path, position, original_name, mime_type,
+            original_path, annotation_path, ai_path, width, height, rotation, created_at
+          ) VALUES (?, 0, 'p', 0, 'a.jpg', 'image/jpeg', 'o', 'a', 'ai', 800, 1200, 0, ?)
+        `).run(revId, NOW_MS);
+      }
+
+      // 1) Web HTTP route with live queue binding
+      const sentBatches: Array<Array<{ body: { jobId: string } }>> = [];
+      const retryRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/teacher-1/retry-failed", {
+        method: "POST",
+      }), {
+        user: { id: "admin-1", username: "micky", role: "admin", mustChangePassword: false },
+        database: db,
+        proofEncryptionKey: KEY_B64,
+        queue: {
+          sendBatch: async (messages) => { sentBatches.push(messages); },
+        },
+      });
+      expect(retryRes?.status).toBe(200);
+      const retryData = (await retryRes!.json() as { ok: boolean; data: Record<string, number> }).data;
+      expect(retryData).toEqual({
+        queuedCount: 2,
+        contentOnlyCount: 1,
+        fullCount: 1,
+        remainingFailedCount: 0,
+      });
+      expect(sentBatches).toHaveLength(1);
+      expect(sentBatches[0]).toHaveLength(2);
+
+      const modes = sqlite.prepare("SELECT review_id, mode, status, error_code FROM analysis_jobs ORDER BY created_at ASC").all() as Array<{
+        review_id: string;
+        mode: string;
+        status: string;
+        error_code: string | null;
+      }>;
+      expect(modes).toEqual([
+        { review_id: "rev-ocr", mode: "content_only", status: "queued", error_code: null },
+        { review_id: "rev-no-ocr", mode: "full", status: "queued", error_code: null },
+      ]);
+
+      // 2) CLI / pending queue dispatch path (without direct queue binding -> scheduled pickup)
+      sqlite.prepare("DELETE FROM analysis_jobs").run();
+      sqlite.prepare("UPDATE reviews SET status = 'failed', analysis_run_id = NULL").run();
+
+      const admin = new D1AdminAccounts(db);
+      const pendingResult = await admin.retryFailedReviews({
+        actor: { id: "admin-1", username: "admin-cli" },
+        targetUserId: "teacher-1",
+        now: NOW,
+      });
+      expect(pendingResult).toMatchObject({ queuedCount: 2, contentOnlyCount: 1, fullCount: 1 });
+      const pendingCodes = sqlite.prepare("SELECT error_code FROM analysis_jobs").all() as Array<{ error_code: string | null }>;
+      expect(pendingCodes).toEqual([{ error_code: PENDING_QUEUE_DISPATCH_CODE }, { error_code: PENDING_QUEUE_DISPATCH_CODE }]);
+
+      const scheduledQueue: Array<{ body: { jobId: string } }> = [];
+      const dispatched = await new D1AnalysisJobs(db).dispatchPendingQueue({
+        sendBatch: async (messages) => { scheduledQueue.push(...messages); },
+      });
+      expect(dispatched).toBe(2);
+      expect(scheduledQueue).toHaveLength(2);
+      const clearedCodes = sqlite.prepare("SELECT error_code FROM analysis_jobs").all() as Array<{ error_code: string | null }>;
+      expect(clearedCodes).toEqual([{ error_code: null }, { error_code: null }]);
+    } finally {
+      sqlite.close();
+    }
+  });
 });

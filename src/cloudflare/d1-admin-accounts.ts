@@ -1,7 +1,13 @@
 import type { AuthenticatedUser, UserRole } from "../auth/auth-types";
 import type { SealedPasswordVerifier } from "../auth/password-proof";
+import { readReviewGuidance } from "../grading-opinions/review-guidance";
+import { ocrCheckpointSchema } from "../ocr/contracts";
+import { D1AnalysisJobs } from "./d1-analysis-jobs";
 import { LOGIN_FAILURE_WINDOW_MS, LOGIN_USERNAME_FAILURE_LIMIT } from "./d1-login-attempts";
 import type { SecurityEventRecorder } from "./worker-auth-routes";
+
+const MAX_ADMIN_RETRY_FAILED_BATCH = 50;
+const QUEUE_SEND_BATCH_MAX = 100;
 
 const ONLINE_WINDOW_MS = 15 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
@@ -690,6 +696,130 @@ export class D1AdminAccounts {
       VALUES (?, 'login_unlocked', ?, ?)
     `).bind(target.id, JSON.stringify({ by: input.actor.username, clearedCount }), nowMs).run();
     return { clearedCount };
+  }
+
+  async retryFailedReviews(input: {
+    actor: Pick<AuthenticatedUser, "id" | "username">;
+    targetUserId: string;
+    queue?: { sendBatch(messages: Array<{ body: { jobId: string } }>): Promise<unknown> };
+    now?: Date;
+  }): Promise<{
+    queuedCount: number;
+    contentOnlyCount: number;
+    fullCount: number;
+    remainingFailedCount: number;
+  }> {
+    const target = await this.findTargetUser(input.targetUserId);
+    if (target.disabled_at !== null) {
+      throw new AdminAccountError("VALIDATION_ERROR", "已停用账号不可发起重批，请先恢复启用", 400);
+    }
+    const nowMs = (input.now ?? new Date()).getTime();
+    const { results: failedRows = [] } = await this.database.prepare(`
+      SELECT reviews.id, reviews.image_revision, reviews.ocr_checkpoint,
+        (
+          SELECT j.teacher_guidance FROM analysis_jobs j
+          WHERE j.review_id = reviews.id
+          ORDER BY j.created_at DESC, j.id DESC LIMIT 1
+        ) AS last_guidance
+      FROM reviews
+      WHERE reviews.owner_id = ? AND reviews.status = 'failed' AND reviews.deleting_at IS NULL
+        AND EXISTS (SELECT 1 FROM review_images WHERE review_images.review_id = reviews.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM analysis_jobs
+          WHERE analysis_jobs.review_id = reviews.id AND analysis_jobs.status IN ('queued', 'running')
+        )
+      ORDER BY reviews.created_at ASC, reviews.id ASC
+      LIMIT ?
+    `).bind(target.id, MAX_ADMIN_RETRY_FAILED_BATCH).all<{
+      id: string;
+      image_revision: number;
+      ocr_checkpoint: string | null;
+      last_guidance: string | null;
+    }>();
+
+    const jobs = new D1AnalysisJobs(this.database);
+    const jobIds: string[] = [];
+    let contentOnlyCount = 0;
+    let fullCount = 0;
+
+    for (const row of failedRows) {
+      let mode: "full" | "content_only" = "full";
+      if (row.ocr_checkpoint) {
+        try {
+          const parsed = ocrCheckpointSchema.safeParse(JSON.parse(row.ocr_checkpoint));
+          if (
+            parsed.success
+            && parsed.data.version === 2
+            && parsed.data.sourceRevision === row.image_revision
+            && parsed.data.pages.length > 0
+            && parsed.data.pages.every((page) => page.readable)
+          ) {
+            mode = "content_only";
+          }
+        } catch {
+          // Malformed OCR checkpoint falls back to full recognition.
+        }
+      }
+      const roundGuidance = row.last_guidance
+        ? (readReviewGuidance(row.last_guidance).current.trim() || undefined)
+        : undefined;
+      try {
+        const result = await jobs.enqueue(
+          target.id,
+          row.id,
+          { mode, ...(roundGuidance ? { teacherGuidance: roundGuidance } : {}) },
+          { pendingQueueDispatch: !input.queue },
+        );
+        if (result.newlyQueued && result.job) {
+          jobIds.push((result.job as { id: string }).id);
+          if (mode === "content_only") contentOnlyCount += 1;
+          else fullCount += 1;
+        }
+      } catch {
+        // Skip individual review conflicts (e.g. concurrent edit/deletion) without failing the batch.
+      }
+    }
+
+    if (input.queue && jobIds.length > 0) {
+      try {
+        for (let offset = 0; offset < jobIds.length; offset += QUEUE_SEND_BATCH_MAX) {
+          const chunk = jobIds.slice(offset, offset + QUEUE_SEND_BATCH_MAX);
+          await input.queue.sendBatch(chunk.map((jobId) => ({ body: { jobId } })));
+        }
+      } catch {
+        // Fallback to 1-minute scheduled cron queue dispatch if immediate sendBatch fails.
+        await jobs.markPendingQueueDispatch(jobIds);
+      }
+    }
+
+    const remainingRow = await this.database.prepare(`
+      SELECT COUNT(*) AS count FROM reviews
+      WHERE owner_id = ? AND status = 'failed' AND deleting_at IS NULL
+    `).bind(target.id).first<{ count: number }>();
+    const remainingFailedCount = Number(remainingRow?.count ?? 0);
+
+    if (jobIds.length > 0) {
+      await this.database.prepare(`
+        INSERT INTO security_events (user_id, event_type, metadata, created_at)
+        VALUES (?, 'failed_reviews_retried', ?, ?)
+      `).bind(
+        target.id,
+        JSON.stringify({
+          by: input.actor.username,
+          queuedCount: jobIds.length,
+          contentOnlyCount,
+          fullCount,
+        }),
+        nowMs,
+      ).run();
+    }
+
+    return {
+      queuedCount: jobIds.length,
+      contentOnlyCount,
+      fullCount,
+      remainingFailedCount,
+    };
   }
 
   private async findTargetUser(userId: string): Promise<{
