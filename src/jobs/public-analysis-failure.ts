@@ -82,6 +82,8 @@ export function describePublicAnalysisFailure(input: {
       : "图片读取失败，请重新上传后再分析";
   } else if (errorCode === "AI_INLINE_IMAGE_TOO_LARGE") {
     summary = image ? `第 ${image} 张图片过大，请重新拍摄后再分析` : "图片过大，请重新拍摄后再分析";
+  } else if (errorCode === "AI_UPSTREAM_HTTP_524" || errorCode.startsWith("AI_UPSTREAM_HTTP_524_")) {
+    summary = `AI 服务响应超时（524），停在「${stage}」，请重新分析`;
   } else if (status?.startsWith("5")) {
     summary = `模型或代理返回 ${status}，停在「${stage}」，请稍后重新分析`;
   } else if (errorCode === "AI_UPSTREAM_HTTP_400" || errorCode.startsWith("AI_UPSTREAM_HTTP_400_")) {

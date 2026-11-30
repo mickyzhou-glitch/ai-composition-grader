@@ -824,11 +824,28 @@ export class OpenAIReviewAdapter {
       timeout: timeoutForBaseUrl(settings.baseUrl),
       maxRetries: AI_MAX_RETRIES,
     });
-    const request = (content: string) => completionContent(client, {
-      model: settings.model,
-      response_format: { type: "json_object" },
-      messages: [{ role: "user", content }],
-    });
+    const isGemini = isGeminiBaseUrl(settings.baseUrl);
+    let useGeminiEffort = isGemini;
+    const request = async (content: string): Promise<string> => {
+      try {
+        return await completionContent(client, {
+          model: settings.model,
+          response_format: { type: "json_object" },
+          ...(useGeminiEffort ? { reasoning_effort: "medium" as const } : {}),
+          messages: [{ role: "user", content }],
+        }, settings.apiKey);
+      } catch (error) {
+        if (useGeminiEffort && error instanceof AiAdapterError && error.upstreamStatus === 400) {
+          useGeminiEffort = false;
+          return completionContent(client, {
+            model: settings.model,
+            response_format: { type: "json_object" },
+            messages: [{ role: "user", content }],
+          }, settings.apiKey);
+        }
+        throw error;
+      }
+    };
     const content = await request(prompt);
     try {
       return validateRewrittenParagraph(

@@ -1094,7 +1094,7 @@ describe("CompositionReviewAdapter", () => {
     expect(requestAt(harness.create).thinking).toEqual({ type: "disabled" });
   });
 
-  it("Gemini 内容模型预留充足输出上限以容纳内部思考与完整 JSON，截断重试提升至 65536", async () => {
+  it("Gemini 内容模型默认启用 medium 思考档位并预留充足输出上限，截断重试提升至 65536，旧模型 400 自动回退", async () => {
     const harness = setup({ baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" });
     const text = JSON.stringify(validResult);
     harness.create.mockResolvedValueOnce({
@@ -1104,8 +1104,18 @@ describe("CompositionReviewAdapter", () => {
     await expect(harness.adapter.analyzeText({ config, paragraphs, studentName: "小艾" }))
       .resolves.toMatchObject({ annotationAnchors: validResult.annotationAnchors });
 
-    expect((harness.create.mock.calls[0][0] as { max_tokens?: number }).max_tokens).toBe(32768);
-    expect((harness.create.mock.calls[1][0] as { max_tokens?: number }).max_tokens).toBe(65536);
+    expect(harness.create.mock.calls[0][0]).toMatchObject({ max_tokens: 32768, reasoning_effort: "medium" });
+    expect(harness.create.mock.calls[1][0]).toMatchObject({ max_tokens: 65536, reasoning_effort: "medium" });
+
+    const noEffortGemini = setup({ baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" });
+    noEffortGemini.create
+      .mockRejectedValueOnce(Object.assign(new Error("reasoning_effort unsupported"), { status: 400 }))
+      .mockResolvedValueOnce(completion(validResult) as never);
+    await expect(noEffortGemini.adapter.analyzeText({ config, paragraphs, studentName: "小艾" }))
+      .resolves.toMatchObject({ annotationAnchors: validResult.annotationAnchors });
+    expect(noEffortGemini.create.mock.calls[0][0]).toMatchObject({ max_tokens: 32768, reasoning_effort: "medium" });
+    expect(noEffortGemini.create.mock.calls[1][0]).toMatchObject({ max_tokens: 32768 });
+    expect(noEffortGemini.create.mock.calls[1][0]).not.toHaveProperty("reasoning_effort");
 
     const legacyGemini = setup({ baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" });
     legacyGemini.create
@@ -1115,6 +1125,39 @@ describe("CompositionReviewAdapter", () => {
       .resolves.toMatchObject({ annotationAnchors: validResult.annotationAnchors });
     expect((legacyGemini.create.mock.calls[0][0] as { max_tokens?: number }).max_tokens).toBe(32768);
     expect((legacyGemini.create.mock.calls[1][0] as { max_tokens?: number }).max_tokens).toBe(8192);
+    expect(legacyGemini.create.mock.calls[1][0]).not.toHaveProperty("reasoning_effort");
+  });
+
+  it("初稿已成功时，结构复核或返修阶段若遇上游 524/网络失败，保留已有有效初稿而非整篇失败", async () => {
+    const essay = sizedEssay([110, 110, 220, 110, 110]);
+    const audit524 = setup();
+    audit524.create
+      .mockResolvedValueOnce(completion({ ...validResult, report: { ...report, rewrittenEssay: essay } }))
+      .mockRejectedValueOnce(Object.assign(new Error("AI upstream request failed"), { status: 524 }));
+    const preservedOnAuditError = await audit524.adapter.analyzeText({
+      config: paragraphPlanConfig,
+      paragraphs,
+      studentName: "小艾",
+    });
+    expect(audit524.create).toHaveBeenCalledTimes(2);
+    expect(preservedOnAuditError.report.rewrittenEssay).toEqual(essay);
+    expect(preservedOnAuditError.report.structureAudit).toMatchObject({ passed: false, repairAttempts: 0, rounds: [] });
+    expect(preservedOnAuditError.report.structureAudit!.note).toContain("结构复核请求失败");
+
+    const repair524 = setup();
+    repair524.create
+      .mockResolvedValueOnce(completion({ ...validResult, report: { ...report, rewrittenEssay: essay } }))
+      .mockResolvedValueOnce(completion(auditReply(paragraphPlanConfig.structureRequirements, essay, { 1: [1] })))
+      .mockRejectedValueOnce(Object.assign(new Error("AI upstream request failed"), { status: 524 }));
+    const preservedOnRepairError = await repair524.adapter.analyzeText({
+      config: paragraphPlanConfig,
+      paragraphs,
+      studentName: "小艾",
+    });
+    expect(repair524.create).toHaveBeenCalledTimes(3);
+    expect(preservedOnRepairError.report.rewrittenEssay).toEqual(essay);
+    expect(preservedOnRepairError.report.structureAudit).toMatchObject({ passed: false, repairAttempts: 1 });
+    expect(preservedOnRepairError.report.structureAudit!.note).toContain("返修请求失败");
   });
 
   it("把原文、姓名和教师意见都标记为数据并以原文事实为准", async () => {

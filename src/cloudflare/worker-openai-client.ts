@@ -83,9 +83,21 @@ export function upstreamErrorDetail(
   return compact.length > limit ? `${compact.slice(0, limit)}…` : compact;
 }
 
-const RETRYABLE_UPSTREAM_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE_UPSTREAM_STATUSES = new Set([429, 500, 502, 503, 504, 520, 522, 524]);
 const DEFAULT_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 3_000;
+const MAX_STREAM_CONTENT_CHARS = 2_000_000;
+const MAX_SSE_BUFFER_CHARS = 524_288;
+const MAX_SSE_EVENT_LINES = 64;
+
+class TransientStreamError extends Error {
+  readonly code = "stream_incomplete";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "TransientStreamError";
+  }
+}
 
 function retryDelayMs(response: Response | null, attempt: number, timeoutMs: number): number {
   if (timeoutMs <= 20) return 0;
@@ -102,13 +114,200 @@ function retryDelayMs(response: Response | null, attempt: number, timeoutMs: num
 function isTransientFetchFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error.name === "AbortError" || error.name === "TimeoutError") return false;
-  return error instanceof TypeError;
+  return error instanceof TypeError || error instanceof TransientStreamError;
+}
+
+function isStreamUnsupportedError(payload: unknown): boolean {
+  const detail = upstreamErrorDetail(payload, 300) ?? "";
+  return /\bstream(?:ing)?\b/iu.test(detail);
+}
+
+async function readSseChatCompletion(
+  response: Response,
+  literalSecret?: string,
+): Promise<{ choices: Array<{ message: { content: string | null }; finish_reason?: string | null }> }> {
+  if (!response.body) {
+    throw new TransientStreamError("AI upstream stream had no body");
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let lineBuffer = "";
+  let eventDataLines: string[] = [];
+  let eventDataChars = 0;
+  const contentParts: string[] = [];
+  let contentLength = 0;
+  let finishReason: string | undefined;
+  let sawChoice = false;
+  let sawDone = false;
+
+  const consumeEventData = (rawData: string, atEof = false): void => {
+    const trimmed = rawData.trim();
+    if (!trimmed) return;
+    if (trimmed === "[DONE]") {
+      sawDone = true;
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      if (atEof && !sawDone) {
+        throw new TransientStreamError("AI upstream stream ended mid-event");
+      }
+      throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
+    }
+    const unwrapped = unwrapErrorEntry(parsed);
+    const unwrappedRecord = typeof unwrapped === "object" && unwrapped !== null
+      ? (unwrapped as Record<string, unknown>)
+      : null;
+    const hasChoices = unwrappedRecord !== null
+      && Array.isArray(unwrappedRecord.choices)
+      && unwrappedRecord.choices.length > 0;
+    if (unwrappedRecord && unwrappedRecord.error && !hasChoices) {
+      const errRecord = typeof unwrappedRecord.error === "object" && unwrappedRecord.error !== null
+        ? (unwrappedRecord.error as Record<string, unknown>)
+        : null;
+      const status = typeof errRecord?.code === "number" && errRecord.code >= 400 && errRecord.code < 600
+        ? errRecord.code
+        : undefined;
+      const detail = upstreamErrorDetail(parsed, UPSTREAM_DETAIL_LIMIT, literalSecret);
+      throw Object.assign(new Error("AI upstream request failed"), {
+        ...(status !== undefined ? { status } : {}),
+        code: safeProviderCode(parsed, literalSecret),
+        ...(detail ? { error: { message: detail } } : {}),
+      });
+    }
+    if (typeof parsed !== "object" || parsed === null || !("choices" in parsed) || !Array.isArray(parsed.choices)) {
+      return;
+    }
+    if (parsed.choices.length === 0) return;
+    sawChoice = true;
+    const first = parsed.choices[0] as {
+      delta?: { content?: unknown };
+      message?: { content?: unknown };
+      finish_reason?: unknown;
+    } | undefined;
+    const piece = typeof first?.delta?.content === "string"
+      ? first.delta.content
+      : first?.delta === undefined && typeof first?.message?.content === "string"
+        ? first.message.content
+        : "";
+    if (piece.length > 0) {
+      contentLength += piece.length;
+      if (contentLength > MAX_STREAM_CONTENT_CHARS) {
+        throw Object.assign(new Error("AI upstream response exceeded limit"), { code: "output_truncated" });
+      }
+      contentParts.push(piece);
+    }
+    if (typeof first?.finish_reason === "string" && first.finish_reason.length > 0) {
+      finishReason = first.finish_reason;
+    }
+  };
+
+  const flushEvent = (atEof = false): void => {
+    if (eventDataLines.length === 0) return;
+    const joined = eventDataLines.join("\n");
+    eventDataLines = [];
+    eventDataChars = 0;
+    consumeEventData(joined, atEof);
+  };
+
+  const canFlushStandaloneData = (): boolean => {
+    if (eventDataLines.length === 0) return false;
+    const joined = eventDataLines.join("\n").trim();
+    if (joined === "[DONE]") return true;
+    if (!joined.startsWith("{") && !joined.startsWith("[")) return false;
+    try {
+      JSON.parse(joined);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const processLine = (rawLine: string, atEof = false): void => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "") {
+      flushEvent(atEof);
+      return;
+    }
+    if (line.startsWith(":")) return;
+    if (line.startsWith("data:")) {
+      if (canFlushStandaloneData()) flushEvent(false);
+      const afterColon = line.slice(5);
+      const payloadLine = afterColon.startsWith(" ") ? afterColon.slice(1) : afterColon;
+      eventDataChars += payloadLine.length;
+      if (eventDataChars > MAX_SSE_BUFFER_CHARS || eventDataLines.length >= MAX_SSE_EVENT_LINES) {
+        throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
+      }
+      eventDataLines.push(payloadLine);
+    }
+  };
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        lineBuffer += decoder.decode();
+        if (lineBuffer.length > MAX_SSE_BUFFER_CHARS) {
+          throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
+        }
+        if (lineBuffer.length > 0) {
+          const remainingLines = lineBuffer.split("\n");
+          lineBuffer = "";
+          for (let idx = 0; idx < remainingLines.length; idx += 1) {
+            processLine(remainingLines[idx]!, idx === remainingLines.length - 1);
+          }
+        }
+        flushEvent(true);
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      lineBuffer += decoder.decode(value, { stream: true });
+      let newlineIdx = lineBuffer.indexOf("\n");
+      if (newlineIdx === -1 && lineBuffer.length > MAX_SSE_BUFFER_CHARS) {
+        throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
+      }
+      while (newlineIdx !== -1) {
+        if (newlineIdx > MAX_SSE_BUFFER_CHARS) {
+          throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
+        }
+        const line = lineBuffer.slice(0, newlineIdx);
+        lineBuffer = lineBuffer.slice(newlineIdx + 1);
+        processLine(line, false);
+        if (sawDone) break;
+        newlineIdx = lineBuffer.indexOf("\n");
+      }
+      if (lineBuffer.length > MAX_SSE_BUFFER_CHARS) {
+        throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
+      }
+      if (sawDone) {
+        eventDataLines = [];
+        eventDataChars = 0;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  }
+
+  if (!sawChoice || (!sawDone && !finishReason)) {
+    throw new TransientStreamError("AI upstream stream ended prematurely");
+  }
+  return {
+    choices: [{
+      message: { content: contentParts.join("") },
+      ...(finishReason !== undefined ? { finish_reason: finishReason } : {}),
+    }],
+  };
 }
 
 /**
- * Uses the same minimal HTTP contract as the successful connection test.
- * Some OpenAI-compatible gateways reject the SDK's additional telemetry
- * headers even when they support the Chat Completions API.
+ * Uses the same minimal HTTP contract as the successful connection test, while
+ * requesting SSE streaming by default so long reasoning runs flush response
+ * headers immediately instead of hitting Cloudflare's ~100-120s HTTP 524 wall.
  */
 export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICompatibleClient => ({
   chat: {
@@ -116,20 +315,25 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
       async create(input: unknown) {
         const url = `${options.baseURL.replace(/\/+$/u, "")}/chat/completions`;
         const headers = aiRequestHeaders(options.baseURL, options.apiKey);
-        const body = JSON.stringify(input);
+        const requestObject = typeof input === "object" && input !== null && !Array.isArray(input)
+          ? (input as Record<string, unknown>)
+          : null;
+        let useStream = requestObject !== null && requestObject.stream === undefined;
         const maxRetries = Math.max(0, Math.trunc(options.maxRetries ?? 0));
 
         for (let attempt = 0; ; attempt += 1) {
+          const signal = AbortSignal.timeout(options.timeout);
+          const body = JSON.stringify(useStream && requestObject ? { ...requestObject, stream: true } : input);
           let response: Response;
           try {
             response = await fetch(url, {
               method: "POST",
               headers,
               body,
-              signal: AbortSignal.timeout(options.timeout),
+              signal,
             });
           } catch (error) {
-            if (attempt < maxRetries && isTransientFetchFailure(error)) {
+            if (attempt < maxRetries && !signal.aborted && isTransientFetchFailure(error)) {
               const delay = retryDelayMs(null, attempt, options.timeout);
               if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
               continue;
@@ -144,8 +348,13 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
             continue;
           }
 
-          const payload = await responsePayload(response);
           if (!response.ok) {
+            const payload = await responsePayload(response);
+            if (useStream && response.status === 400 && isStreamUnsupportedError(payload)) {
+              useStream = false;
+              attempt -= 1;
+              continue;
+            }
             const detail = upstreamErrorDetail(payload, UPSTREAM_DETAIL_LIMIT, options.apiKey);
             throw Object.assign(new Error("AI upstream request failed"), {
               status: response.status,
@@ -153,6 +362,29 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
               ...(detail ? { error: { message: detail } } : {}),
             });
           }
+
+          const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+          if (contentType.includes("text/event-stream")) {
+            try {
+              return await readSseChatCompletion(response, options.apiKey);
+            } catch (error) {
+              const errStatus = typeof (error as { status?: unknown })?.status === "number"
+                ? (error as { status: number }).status
+                : undefined;
+              if (
+                attempt < maxRetries
+                && !signal.aborted
+                && (isTransientFetchFailure(error) || (errStatus !== undefined && RETRYABLE_UPSTREAM_STATUSES.has(errStatus)))
+              ) {
+                const delay = retryDelayMs(null, attempt, options.timeout);
+                if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+                continue;
+              }
+              throw error;
+            }
+          }
+
+          const payload = await responsePayload(response);
           if (typeof payload !== "object" || payload === null || !("choices" in payload) || !Array.isArray(payload.choices)) {
             throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
           }
