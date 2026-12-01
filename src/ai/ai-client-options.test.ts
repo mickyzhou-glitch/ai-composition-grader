@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   AI_TIMEOUT_MS,
   describeUpstreamAiError,
+  GEMINI_AI_TIMEOUT_MS,
   timeoutForBaseUrl,
   XAI_AI_TIMEOUT_MS,
 } from "./ai-client-options";
@@ -13,7 +14,7 @@ describe("timeoutForBaseUrl", () => {
     expect(timeoutForBaseUrl("https://api.x.ai/v1/")).toBe(XAI_AI_TIMEOUT_MS);
     expect(timeoutForBaseUrl("https://API.X.AI/v1")).toBe(XAI_AI_TIMEOUT_MS);
     expect(timeoutForBaseUrl("https://gateway.x.ai/v1")).toBe(XAI_AI_TIMEOUT_MS);
-    expect(timeoutForBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai")).toBe(XAI_AI_TIMEOUT_MS);
+    expect(timeoutForBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai")).toBe(GEMINI_AI_TIMEOUT_MS);
   });
 
   it("keeps the default timeout for other providers", () => {

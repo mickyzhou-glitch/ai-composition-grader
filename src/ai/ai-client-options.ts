@@ -1,6 +1,8 @@
 export const AI_TIMEOUT_MS = 180_000;
 /** xAI reasoning models need a slightly longer timeout than standard providers, capped at 4 minutes so a single hung connection cannot stall the 15-minute queue consumer. */
 export const XAI_AI_TIMEOUT_MS = 240_000;
+/** Gemini frontier reasoning streams thought chunks continuously; allow 5 minutes per streaming call under 4-way queue concurrency. */
+export const GEMINI_AI_TIMEOUT_MS = 300_000;
 export const AI_MAX_RETRIES = 1;
 
 const UPSTREAM_DETAIL_LIMIT = 160;
@@ -43,8 +45,9 @@ export function imageUrlContentPart(url: string, baseUrl: string): {
 
 export function timeoutForBaseUrl(baseUrl: string): number {
   try {
+    if (isGeminiBaseUrl(baseUrl)) return GEMINI_AI_TIMEOUT_MS;
     const host = new URL(baseUrl).hostname.toLowerCase();
-    if (host === "api.x.ai" || host.endsWith(".x.ai") || isGeminiBaseUrl(baseUrl)) {
+    if (host === "api.x.ai" || host.endsWith(".x.ai")) {
       return XAI_AI_TIMEOUT_MS;
     }
   } catch {

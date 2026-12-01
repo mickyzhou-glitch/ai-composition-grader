@@ -27,6 +27,7 @@ export const CONTENT_TRUNCATION_RETRY_MAX_TOKENS = 16384;
 export const GEMINI_CONTENT_MAX_TOKENS = 32768;
 export const GEMINI_CONTENT_TRUNCATION_RETRY_MAX_TOKENS = 65536;
 export const GEMINI_CONTENT_REASONING_EFFORT = "medium" as const;
+export const GEMINI_AUDIT_REASONING_EFFORT = "low" as const;
 const TRUNCATION_CONCISE_REMINDER = "上一次输出因超出长度限制被截断，请精简修改动作与批注措辞、省略非必需冗余字段，确保输出完整闭合的 JSON。";
 import {
   AiAdapterError,
@@ -671,6 +672,9 @@ export class CompositionReviewAdapter {
         try {
           response = await completionJsonWithFinish(client, {
             ...requestOptions,
+            ...(requestOptions.reasoning_effort !== undefined
+              ? { reasoning_effort: GEMINI_AUDIT_REASONING_EFFORT }
+              : {}),
             messages: [
               { role: "system", content: structureAuditPrompt(tasks, teacherGuidanceRule(safeInput.teacherGuidance), allowSuperseded) },
               { role: "user", content: JSON.stringify({ essay }) },

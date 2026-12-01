@@ -317,4 +317,133 @@ describe("createWorkerOpenAIClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     vi.unstubAllGlobals();
   });
+
+  it("对 Gemini 真实消息请求自动走原生 streamGenerateContent?alt=sse 并开启 includeThoughts 心跳防 524，过滤 thought 分片只返回纯正文", async () => {
+    const encoder = new TextEncoder();
+    const geminiSse = [
+      "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"先逐段审视原文结构与字数……\",\"thought\":true,\"thoughtSignature\":\"sig-1\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}\n\n",
+      "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"再核对第3段详写动作细节……\",\"thought\":true}]}}]}\n\n",
+      "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"{\\\"report\\\":{\\\"grade\\\":\\\"A\\\"\" }]} }]}\n\n",
+      "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"}} \"}]},\"finishReason\":\"STOP\"}]}\n\n",
+    ].join("");
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(geminiSse));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } }))
+      // 第二次测试：MAX_TOKENS 映射为 finish_reason: "length"
+      .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"思考中\",\"thought\":true}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n",
+          ));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }))
+      // 第三次测试：旧模型不支持 thinkingLevel（自然语言空格格式）-> 自动回退仅保留 includeThoughts -> 再不支持 thinkingConfig -> 回退不带 thinkingConfig
+      .mockResolvedValueOnce(new Response(JSON.stringify([{
+        error: { code: 400, message: "Thinking level MEDIUM is not supported for this model", status: "INVALID_ARGUMENT" },
+      }]), { status: 400, headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify([{
+        error: { code: 400, message: "Thinking is not supported for this model", status: "INVALID_ARGUMENT" },
+      }]), { status: 400, headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"{\\\"legacy\\\":true}\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+          ));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = createWorkerOpenAIClient({
+      apiKey: "gemini-native-key",
+      baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      timeout: 300_000,
+      maxRetries: 0,
+    });
+
+    const result = await client.chat.completions.create({
+      model: "gemini-4-carbon",
+      max_tokens: 32768,
+      reasoning_effort: "medium",
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: "你是语文老师。" },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "请识别并批改：" },
+            { type: "image_url", image_url: { url: "data:image/jpg;base64,eA==" } },
+          ],
+        },
+        { role: "user", content: "补充要求：注意分段。" },
+      ],
+    });
+
+    expect(result).toEqual({
+      choices: [{
+        message: { content: "{\"report\":{\"grade\":\"A\"}} " },
+        finish_reason: "stop",
+      }],
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+    );
+    const firstInit = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(firstInit.headers).toEqual({
+      "x-goog-api-key": "gemini-native-key",
+      "content-type": "application/json",
+    });
+    const firstPayload = JSON.parse(firstInit.body as string) as Record<string, unknown>;
+    expect(firstPayload).toEqual({
+      systemInstruction: { parts: [{ text: "你是语文老师。" }] },
+      // 连续两条 user 消息自动合并进同一 user turn 的 parts，避免 Gemini 角色交替校验报错
+      contents: [{
+        role: "user",
+        parts: [
+          { text: "请识别并批改：" },
+          { inlineData: { mimeType: "image/jpeg", data: "eA==" } },
+          { text: "补充要求：注意分段。" },
+        ],
+      }],
+      generationConfig: {
+        maxOutputTokens: 32768,
+        responseMimeType: "application/json",
+        thinkingConfig: {
+          includeThoughts: true,
+          thinkingLevel: "medium",
+        },
+      },
+    });
+
+    const truncated = await client.chat.completions.create({
+      model: "gemini-4-carbon",
+      messages: [{ role: "user", content: "长文" }],
+    });
+    expect(truncated).toEqual({
+      choices: [{ message: { content: "" }, finish_reason: "length" }],
+    });
+
+    const legacy = await client.chat.completions.create({
+      model: "gemini-2.0-flash",
+      reasoning_effort: "medium",
+      messages: [{ role: "user", content: "你好" }],
+    });
+    expect(legacy).toEqual({
+      choices: [{ message: { content: "{\"legacy\":true}" }, finish_reason: "stop" }],
+    });
+    const thoughtsOnlyPayload = JSON.parse((fetchMock.mock.calls[3]?.[1] as RequestInit).body as string) as {
+      generationConfig?: { thinkingConfig?: unknown };
+    };
+    expect(thoughtsOnlyPayload.generationConfig?.thinkingConfig).toEqual({ includeThoughts: true });
+    const noThinkingPayload = JSON.parse((fetchMock.mock.calls[4]?.[1] as RequestInit).body as string) as {
+      generationConfig?: { thinkingConfig?: unknown };
+    };
+    expect(noThinkingPayload.generationConfig).toBeUndefined();
+    vi.unstubAllGlobals();
+  });
 });

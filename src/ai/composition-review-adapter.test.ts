@@ -1126,6 +1126,19 @@ describe("CompositionReviewAdapter", () => {
     expect((legacyGemini.create.mock.calls[0][0] as { max_tokens?: number }).max_tokens).toBe(32768);
     expect((legacyGemini.create.mock.calls[1][0] as { max_tokens?: number }).max_tokens).toBe(8192);
     expect(legacyGemini.create.mock.calls[1][0]).not.toHaveProperty("reasoning_effort");
+
+    const essay = sizedEssay([110, 110, 220, 110, 110]);
+    const geminiWithAudit = setup({ baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" });
+    geminiWithAudit.create
+      .mockResolvedValueOnce(completion({ ...validResult, report: { ...report, rewrittenEssay: essay } }) as never)
+      .mockResolvedValueOnce(completion(auditReply(paragraphPlanConfig.structureRequirements, essay)) as never);
+    await geminiWithAudit.adapter.analyzeText({
+      config: paragraphPlanConfig,
+      paragraphs,
+      studentName: "小艾",
+    });
+    expect(geminiWithAudit.create.mock.calls[0][0]).toMatchObject({ reasoning_effort: "medium" });
+    expect(geminiWithAudit.create.mock.calls[1][0]).toMatchObject({ reasoning_effort: "low" });
   });
 
   it("初稿已成功时，结构复核或返修阶段若遇上游 524/网络失败，保留已有有效初稿而非整篇失败", async () => {

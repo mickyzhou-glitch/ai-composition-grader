@@ -1,4 +1,4 @@
-import { isSafeProviderErrorCode, redactAiSecrets } from "../ai/ai-client-options";
+import { isGeminiBaseUrl, isSafeProviderErrorCode, redactAiSecrets } from "../ai/ai-client-options";
 import type { OpenAIClientFactory, OpenAICompatibleClient } from "../ai/openai-review-adapter";
 import { aiRequestHeaders } from "./ai-request-headers";
 
@@ -122,6 +122,174 @@ function isStreamUnsupportedError(payload: unknown): boolean {
   return /\bstream(?:ing)?\b/iu.test(detail);
 }
 
+type GeminiThinkingMode = "full" | "thoughts_only" | "none";
+
+interface GeminiContentPart {
+  text?: string;
+  inlineData?: { mimeType: string; data: string };
+}
+
+function extractMessageText(content: unknown): string | null {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const entry of content) {
+    if (typeof entry !== "object" || entry === null) return null;
+    const item = entry as { type?: unknown; text?: unknown };
+    if (item.type !== "text" || typeof item.text !== "string") return null;
+    parts.push(item.text);
+  }
+  return parts.join("\n");
+}
+
+function parseBase64ImageDataUrl(rawUrl: string): { mimeType: string; data: string } | null {
+  const marker = ";base64,";
+  const markerIdx = rawUrl.indexOf(marker);
+  if (markerIdx <= 5 || !rawUrl.slice(0, 5).toLowerCase().startsWith("data:")) return null;
+  const rawMime = rawUrl.slice(5, markerIdx).trim().toLowerCase();
+  if (!/^image\/[a-z0-9.+-]+$/u.test(rawMime)) return null;
+  const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  const rawData = rawUrl.slice(markerIdx + marker.length);
+  if (!rawData || /[^A-Za-z0-9+/=\s]/u.test(rawData)) return null;
+  const data = rawData.replace(/\s+/gu, "");
+  return data.length > 0 ? { mimeType, data } : null;
+}
+
+function convertGeminiMessageParts(content: unknown): GeminiContentPart[] | null {
+  if (typeof content === "string") return [{ text: content }];
+  if (!Array.isArray(content)) return null;
+  const parts: GeminiContentPart[] = [];
+  for (const entry of content) {
+    if (typeof entry !== "object" || entry === null) return null;
+    const item = entry as { type?: unknown; text?: unknown; image_url?: { url?: unknown } };
+    if (item.type === "text" && typeof item.text === "string") {
+      parts.push({ text: item.text });
+      continue;
+    }
+    if (item.type === "image_url" && typeof item.image_url?.url === "string") {
+      const parsedImage = parseBase64ImageDataUrl(item.image_url.url);
+      if (!parsedImage) return null;
+      parts.push({ inlineData: parsedImage });
+      continue;
+    }
+    return null;
+  }
+  return parts.length > 0 ? parts : null;
+}
+
+function buildGeminiNativeStreamSpec(
+  baseURL: string,
+  apiKey: string,
+  requestObject: Record<string, unknown> | null,
+  thinkingMode: GeminiThinkingMode,
+): { url: string; headers: Record<string, string>; body: string } | null {
+  if (!requestObject || !isGeminiBaseUrl(baseURL) || requestObject.stream === false) return null;
+  if (typeof requestObject.model !== "string" || !requestObject.model.trim()) return null;
+  if (!Array.isArray(requestObject.messages) || requestObject.messages.length === 0) return null;
+
+  const systemTexts: string[] = [];
+  const contents: Array<{ role: "user" | "model"; parts: GeminiContentPart[] }> = [];
+  for (const rawMsg of requestObject.messages) {
+    if (typeof rawMsg !== "object" || rawMsg === null) return null;
+    const msg = rawMsg as { role?: unknown; content?: unknown };
+    if (msg.role === "system" || msg.role === "developer") {
+      const text = extractMessageText(msg.content);
+      if (text === null) return null;
+      if (text.trim().length > 0) systemTexts.push(text);
+      continue;
+    }
+    if (msg.role === "user" || msg.role === "assistant") {
+      const parts = convertGeminiMessageParts(msg.content);
+      if (!parts) return null;
+      const role: "user" | "model" = msg.role === "assistant" ? "model" : "user";
+      const previous = contents.at(-1);
+      if (previous && previous.role === role) {
+        previous.parts.push(...parts);
+      } else {
+        contents.push({ role, parts });
+      }
+      continue;
+    }
+    return null;
+  }
+  if (contents.length === 0) return null;
+
+  const parsedBase = new URL(baseURL);
+  const apiVersion = (/^\/(v1alpha|v1beta|v1)(?:\/|$)/iu.exec(parsedBase.pathname)?.[1] ?? "v1beta").toLowerCase();
+  const cleanModel = requestObject.model.trim().replace(/^models\//iu, "");
+  if (!cleanModel) return null;
+  const url = `${parsedBase.origin}/${apiVersion}/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`;
+
+  const rawMaxTokens = requestObject.max_tokens ?? requestObject.max_completion_tokens;
+  const maxOutputTokens = typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
+    ? Math.trunc(rawMaxTokens)
+    : undefined;
+  const responseFormat = typeof requestObject.response_format === "object" && requestObject.response_format !== null
+    ? (requestObject.response_format as { type?: unknown }).type
+    : undefined;
+  const rawEffort = typeof requestObject.reasoning_effort === "string"
+    ? requestObject.reasoning_effort.trim().toLowerCase()
+    : "";
+  const thinkingConfig = thinkingMode === "full"
+    ? {
+      includeThoughts: true,
+      ...(rawEffort ? { thinkingLevel: rawEffort } : {}),
+    }
+    : thinkingMode === "thoughts_only"
+      ? { includeThoughts: true }
+      : undefined;
+
+  const generationConfig: Record<string, unknown> = {
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(responseFormat === "json_object" ? { responseMimeType: "application/json" } : {}),
+    ...(thinkingConfig ? { thinkingConfig } : {}),
+  };
+
+  const payload: Record<string, unknown> = {
+    ...(systemTexts.length > 0 ? { systemInstruction: { parts: [{ text: systemTexts.join("\n\n") }] } } : {}),
+    contents,
+    ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+  };
+
+  return {
+    url,
+    headers: {
+      "x-goog-api-key": apiKey,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  };
+}
+
+function normalizeGeminiFinishReason(raw: string): string {
+  const upper = raw.toUpperCase();
+  if (upper === "MAX_TOKENS") return "length";
+  if (upper === "STOP") return "stop";
+  return raw.toLowerCase();
+}
+
+function nextGeminiThinkingFallback(
+  current: GeminiThinkingMode,
+  payload: unknown,
+): GeminiThinkingMode | null {
+  if (current === "none") return null;
+  const detail = upstreamErrorDetail(payload, 300) ?? "";
+  if (/maxOutputTokens|max_tokens/iu.test(detail) && !/thinking|includeThoughts|include_thoughts/iu.test(detail)) {
+    return null;
+  }
+  if (
+    current === "full"
+    && /thinkingLevel|thinking_level|thinking\s+level/iu.test(detail)
+    && !/includeThoughts|include_thoughts|thinking is not supported/iu.test(detail)
+  ) {
+    return "thoughts_only";
+  }
+  if (/thinking|includeThoughts|include_thoughts/iu.test(detail)) {
+    return "none";
+  }
+  return null;
+}
+
 async function readSseChatCompletion(
   response: Response,
   literalSecret?: string,
@@ -176,6 +344,44 @@ async function readSseChatCompletion(
         code: safeProviderCode(parsed, literalSecret),
         ...(detail ? { error: { message: detail } } : {}),
       });
+    }
+    if (typeof parsed === "object" && parsed !== null && ("candidates" in parsed || "promptFeedback" in parsed)) {
+      const gemini = parsed as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: unknown; thought?: unknown }> };
+          finishReason?: unknown;
+        }>;
+        promptFeedback?: { blockReason?: unknown };
+      };
+      if (Array.isArray(gemini.candidates) && gemini.candidates.length > 0) {
+        sawChoice = true;
+        const candidate = gemini.candidates[0];
+        const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+        for (const part of parts) {
+          if (part && part.thought === true) continue;
+          const piece = typeof part?.text === "string" ? part.text : "";
+          if (piece.length > 0) {
+            contentLength += piece.length;
+            if (contentLength > MAX_STREAM_CONTENT_CHARS) {
+              throw Object.assign(new Error("AI upstream response exceeded limit"), { code: "output_truncated" });
+            }
+            contentParts.push(piece);
+          }
+        }
+        if (
+          typeof candidate?.finishReason === "string"
+          && candidate.finishReason.length > 0
+          && candidate.finishReason.toUpperCase() !== "FINISH_REASON_UNSPECIFIED"
+        ) {
+          finishReason = normalizeGeminiFinishReason(candidate.finishReason);
+        }
+        return;
+      }
+      if (typeof gemini.promptFeedback?.blockReason === "string" && gemini.promptFeedback.blockReason.length > 0) {
+        sawChoice = true;
+        finishReason = "content_filter";
+        return;
+      }
     }
     if (typeof parsed !== "object" || parsed === null || !("choices" in parsed) || !Array.isArray(parsed.choices)) {
       return;
@@ -313,17 +519,25 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
   chat: {
     completions: {
       async create(input: unknown) {
-        const url = `${options.baseURL.replace(/\/+$/u, "")}/chat/completions`;
-        const headers = aiRequestHeaders(options.baseURL, options.apiKey);
+        const openAiUrl = `${options.baseURL.replace(/\/+$/u, "")}/chat/completions`;
+        const openAiHeaders = aiRequestHeaders(options.baseURL, options.apiKey);
         const requestObject = typeof input === "object" && input !== null && !Array.isArray(input)
           ? (input as Record<string, unknown>)
           : null;
         let useStream = requestObject !== null && requestObject.stream === undefined;
+        let geminiThinkingMode: GeminiThinkingMode = "full";
         const maxRetries = Math.max(0, Math.trunc(options.maxRetries ?? 0));
 
         for (let attempt = 0; ; attempt += 1) {
           const signal = AbortSignal.timeout(options.timeout);
-          const body = JSON.stringify(useStream && requestObject ? { ...requestObject, stream: true } : input);
+          const geminiSpec = useStream
+            ? buildGeminiNativeStreamSpec(options.baseURL, options.apiKey, requestObject, geminiThinkingMode)
+            : null;
+          const url = geminiSpec ? geminiSpec.url : openAiUrl;
+          const headers = geminiSpec ? geminiSpec.headers : openAiHeaders;
+          const body = geminiSpec
+            ? geminiSpec.body
+            : JSON.stringify(useStream && requestObject ? { ...requestObject, stream: true } : input);
           let response: Response;
           try {
             response = await fetch(url, {
@@ -350,6 +564,14 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
 
           if (!response.ok) {
             const payload = await responsePayload(response);
+            if (geminiSpec && response.status === 400) {
+              const nextMode = nextGeminiThinkingFallback(geminiThinkingMode, payload);
+              if (nextMode !== null) {
+                geminiThinkingMode = nextMode;
+                attempt -= 1;
+                continue;
+              }
+            }
             if (useStream && response.status === 400 && isStreamUnsupportedError(payload)) {
               useStream = false;
               attempt -= 1;
