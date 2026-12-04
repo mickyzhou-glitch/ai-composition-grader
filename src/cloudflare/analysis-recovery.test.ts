@@ -2,7 +2,7 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initializeSchema } from "../db/init";
-import { D1AnalysisJobs, MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS, MAX_CLOUD_ANALYSIS_RUN_MS } from "./d1-analysis-jobs";
+import { D1AnalysisJobs, MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS, MAX_CLOUD_ANALYSIS_RUN_MS, STAGE_LEASE_MS } from "./d1-analysis-jobs";
 import { D1OcrCheckpointRepository } from "./d1-ocr-checkpoint";
 import { CompositionReviewAdapter } from "../ai/composition-review-adapter";
 import worker, { savePipelineResult } from "../../worker/index";
@@ -177,5 +177,17 @@ describe("abandoned cloud analysis recovery", () => {
       id: "job-stale", ownerId: "owner-1", reviewId: "stale", mode: "full", imageRevision: 1, config: config as never,
     }, { report: { overwritten: true }, annotations: [], ocrRevision: 2 })).rejects.toMatchObject({ code: "ANALYSIS_CONFLICT" });
     expect(f.review("stale")).toEqual(before);
+  });
+
+  it("recovers crashed running jobs once their per-stage lease expires without waiting 16 minutes", async () => {
+    f.seed("lease-expired", { startedAt: NOW - STAGE_LEASE_MS - 1_000, createdAt: NOW - STAGE_LEASE_MS - 2_000 });
+    f.sqlite.prepare("UPDATE analysis_jobs SET lease_expires_at = ? WHERE id = 'job-lease-expired'").run(NOW - 1);
+    f.seed("lease-healthy", { startedAt: NOW - 60_000, createdAt: NOW - 60_000 });
+    f.sqlite.prepare("UPDATE analysis_jobs SET lease_expires_at = ? WHERE id = 'job-lease-healthy'").run(NOW + STAGE_LEASE_MS);
+
+    await worker.scheduled({} as ScheduledController, { DB: f.database } as never);
+    expect(f.job("lease-expired")).toMatchObject({ status: "failed", error_code: "ANALYSIS_TIMEOUT", lease_expires_at: null });
+    expect(f.review("lease-expired")).toMatchObject({ status: "failed", analysis_run_id: null });
+    expect(f.job("lease-healthy").status).toBe("running");
   });
 });

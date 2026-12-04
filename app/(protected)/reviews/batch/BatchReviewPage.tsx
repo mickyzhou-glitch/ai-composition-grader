@@ -14,7 +14,8 @@ import {
 } from "@/src/domain/contracts";
 import { deliveryReadiness } from "@/src/delivery/readiness";
 import { ClassFilter } from "../../../components/ClassFilter";
-import { filterReviewsByClass } from "../../../lib/classification";
+import { TitleFilter } from "../../../components/TitleFilter";
+import { filterReviewsByClass, filterReviewsByTitle } from "../../../lib/classification";
 import { AppHeader } from "../../../components/AppHeader";
 import { BatchReviewReportEditor } from "../../../components/BatchReviewReportEditor";
 import { ErrorBanner } from "../../../components/ErrorBanner";
@@ -52,12 +53,25 @@ interface RevisionJobTracker {
   jobId: string;
 }
 
+function readInitialUrlFilters(): { classFilter: string | null; titleFilter: string | null } {
+  if (typeof window === "undefined") return { classFilter: null, titleFilter: null };
+  const params = new URLSearchParams(window.location.search);
+  return {
+    classFilter: params.has("class") ? params.get("class") : null,
+    titleFilter: params.has("title") ? params.get("title") : null,
+  };
+}
+
 function filterVisibleQueue(
   items: ReviewQueueItemView[],
   classFilter: string | null,
+  titleFilter: string | null,
   search: string,
 ): ReviewQueueItemView[] {
-  return filterReviewsByStudentName(filterReviewsByClass(items, classFilter), search);
+  return filterReviewsByStudentName(
+    filterReviewsByTitle(filterReviewsByClass(items, classFilter), titleFilter),
+    search,
+  );
 }
 
 function normalizePendingExportItems(items: Array<ReviewSummaryView | ReviewView>): Array<ReviewSummaryView | ReviewView> {
@@ -75,7 +89,8 @@ export function BatchReviewPage() {
   const [reviewed, setReviewed] = useState<Array<ReviewSummaryView | ReviewView>>([]);
   const [selectedExportIds, setSelectedExportIds] = useState<Set<string>>(() => new Set());
   const [search, setSearch] = useState("");
-  const [classFilter, setClassFilter] = useState<string | null>(null);
+  const [classFilter, setClassFilter] = useState<string | null>(() => readInitialUrlFilters().classFilter);
+  const [titleFilter, setTitleFilter] = useState<string | null>(() => readInitialUrlFilters().titleFilter);
   const [view, setView] = useState<"review" | "export">("review");
   const [loading, setLoading] = useState(true);
   const [failedDetailKey, setFailedDetailKey] = useState<string | null>(null);
@@ -105,33 +120,35 @@ export function BatchReviewPage() {
   const activeIdRef = useRef<string | null>(activeId);
   const reviewRef = useRef<ReviewView | null>(review);
   const classFilterRef = useRef<string | null>(classFilter);
+  const titleFilterRef = useRef<string | null>(titleFilter);
   const searchRef = useRef<string>(search);
   const returningItemRef = useRef<ReviewQueueItemView | null>(returningItem);
   const selectedExportIdsRef = useRef<Set<string>>(selectedExportIds);
 
-  const visibleQueue = useMemo(() => filterVisibleQueue(queue, classFilter, search), [queue, search, classFilter]);
+  const visibleQueue = useMemo(() => filterVisibleQueue(queue, classFilter, titleFilter, search), [queue, search, classFilter, titleFilter]);
   const visibleQueueRef = useRef<ReviewQueueItemView[]>(visibleQueue);
   useEffect(() => {
     queueRef.current = queue;
     activeIdRef.current = activeId;
     reviewRef.current = review;
     classFilterRef.current = classFilter;
+    titleFilterRef.current = titleFilter;
     searchRef.current = search;
     returningItemRef.current = returningItem;
     selectedExportIdsRef.current = selectedExportIds;
     visibleQueueRef.current = visibleQueue;
-  }, [activeId, classFilter, queue, returningItem, review, search, selectedExportIds, visibleQueue]);
+  }, [activeId, classFilter, queue, returningItem, review, search, selectedExportIds, titleFilter, visibleQueue]);
 
-  // 严格门禁：队列项必须命中当前班级与姓名筛选（visibleQueue），或来自当前班级下显式点击「返回修改」的已审核记录，绝不允许筛选外学生成为当前审核对象
+  // 严格门禁：队列项必须命中当前班级、题目与姓名筛选（visibleQueue），或来自当前班级/题目下显式点击「返回修改」的已审核记录，绝不允许筛选外学生成为当前审核对象
   const visibleActiveQueueItem = useMemo(
     () => visibleQueue.find(({ id }) => id === activeId) ?? null,
     [visibleQueue, activeId],
   );
   const activeReturningItem = useMemo(() => {
     if (!returningItem || returningItem.id !== activeId) return null;
-    if (filterReviewsByClass([returningItem], classFilter).length === 0) return null;
+    if (filterReviewsByTitle(filterReviewsByClass([returningItem], classFilter), titleFilter).length === 0) return null;
     return returningItem;
-  }, [returningItem, activeId, classFilter]);
+  }, [returningItem, activeId, classFilter, titleFilter]);
   const activeItem = visibleActiveQueueItem ?? activeReturningItem;
   const isReturningEdit = Boolean(activeReturningItem && !visibleActiveQueueItem);
 
@@ -139,17 +156,17 @@ export function BatchReviewPage() {
     if (!review || !activeId || !activeItem) return null;
     if (review.id !== activeId || review.id !== activeItem.id) return null;
     if (review.revision !== activeItem.revision) return null;
-    // 二次核验已加载详情自身的班级（及队列搜索名）仍符合当前筛选，防止跨标签页转班后通过旧摘要继续提交
-    if (filterReviewsByClass([{ className: review.className ?? "" }], classFilter).length === 0) return null;
+    // 二次核验已加载详情自身的班级、题目（及队列搜索名）仍符合当前筛选，防止跨标签页改题目/转班后通过旧摘要继续提交
+    if (filterReviewsByTitle(filterReviewsByClass([{ className: review.className ?? "", title: review.config.title }], classFilter), titleFilter).length === 0) return null;
     if (!isReturningEdit && filterReviewsByStudentName([{ studentName: review.studentName ?? "" }], search).length === 0) return null;
     return review;
-  }, [review, activeId, activeItem, classFilter, isReturningEdit, search]);
+  }, [review, activeId, activeItem, classFilter, isReturningEdit, search, titleFilter]);
   const activeCacheKey = activeItem ? cacheKey(activeItem.id, activeItem.revision) : null;
   const detailLoading = Boolean(activeItem && !currentReview && failedDetailKey !== activeCacheKey);
 
   const filteredReviewed = useMemo(
-    () => filterReviewsByClass(reviewed, classFilter),
-    [reviewed, classFilter],
+    () => filterReviewsByTitle(filterReviewsByClass(reviewed, classFilter), titleFilter),
+    [reviewed, classFilter, titleFilter],
   );
   const pendingExportSyncing = useMemo(
     () => filteredReviewed.some((item) => "summarySyncPending" in item && Boolean(item.summarySyncPending)),
@@ -228,7 +245,7 @@ export function BatchReviewPage() {
     ])
       .then(([loadedQueue, loadedReviews]) => {
         if (!active) return;
-        const initialVisible = filterVisibleQueue(loadedQueue, classFilterRef.current, searchRef.current);
+        const initialVisible = filterVisibleQueue(loadedQueue, classFilterRef.current, titleFilterRef.current, searchRef.current);
         const initialId = initialVisible[0]?.id ?? null;
         queueRef.current = loadedQueue;
         activeIdRef.current = initialId;
@@ -269,7 +286,7 @@ export function BatchReviewPage() {
           revision: loaded.revision,
           createdAt: loaded.createdAt,
         };
-        const stillMatchesClass = filterReviewsByClass([loadedMeta], classFilterRef.current).length > 0;
+        const stillMatchesClass = filterReviewsByTitle(filterReviewsByClass([loadedMeta], classFilterRef.current), titleFilterRef.current).length > 0;
         const stillEditableReviewed = isReviewedPendingExport(loaded);
         if (!stillMatchesClass || !stillEditableReviewed) {
           // 另一标签页已将该生转入其他班级或变更导出/退回状态：立即退出返回修改、刷新双清单并回退到当前筛选可见队列
@@ -281,7 +298,7 @@ export function BatchReviewPage() {
               apiFetch<Array<ReviewSummaryView | ReviewView>>("/api/reviews?summary=1&scope=pending-export"),
             ]);
             if (!active) return;
-            const refreshedVisible = filterVisibleQueue(refreshedQueue, classFilterRef.current, searchRef.current);
+            const refreshedVisible = filterVisibleQueue(refreshedQueue, classFilterRef.current, titleFilterRef.current, searchRef.current);
             const fallback = refreshedVisible[0] ?? null;
             const fallbackReview = fallback ? cacheRef.current.get(cacheKey(fallback.id, fallback.revision)) ?? null : null;
             queueRef.current = refreshedQueue;
@@ -340,7 +357,7 @@ export function BatchReviewPage() {
           ]);
           if (!active) return;
           const prevVisibleIndex = visibleQueueRef.current.findIndex(({ id }) => id === current.id);
-          const refreshedVisible = filterVisibleQueue(refreshedQueue, classFilterRef.current, searchRef.current);
+          const refreshedVisible = filterVisibleQueue(refreshedQueue, classFilterRef.current, titleFilterRef.current, searchRef.current);
           queueRef.current = refreshedQueue;
           setQueue(refreshedQueue);
           if (pendingSeq === pendingExportSeqRef.current) {
@@ -462,7 +479,7 @@ export function BatchReviewPage() {
           // 先完成队列重取并落入页面状态，最后才从 revisionJobs 移除已完成项，避免提前触发 effect cleanup 丢弃延迟返回的队列响应
           const loaded = await apiFetch<ReviewQueueItemView[]>("/api/reviews/review-queue");
           if (!mountedRef.current) return;
-          const nextVisible = filterVisibleQueue(loaded, classFilterRef.current, searchRef.current);
+          const nextVisible = filterVisibleQueue(loaded, classFilterRef.current, titleFilterRef.current, searchRef.current);
           queueRef.current = loaded;
           setQueue(loaded);
           setActiveId((current) => {
@@ -528,9 +545,9 @@ export function BatchReviewPage() {
     setRevisionDialogOpen(false);
   }
 
-  function updateSearch(value: string, nextClass = classFilter) {
-    const nextVisible = filterVisibleQueue(queueRef.current, nextClass, value);
-    const keepReturning = returningItem && returningItem.id === activeId && filterReviewsByClass([returningItem], nextClass).length > 0;
+  function updateSearch(value: string, nextClass = classFilter, nextTitle = titleFilter) {
+    const nextVisible = filterVisibleQueue(queueRef.current, nextClass, nextTitle, value);
+    const keepReturning = returningItem && returningItem.id === activeId && filterReviewsByTitle(filterReviewsByClass([returningItem], nextClass), nextTitle).length > 0;
     if (activeId && !keepReturning && !nextVisible.some(({ id }) => id === activeId)) {
       if (dirty && !window.confirm("当前修改尚未审核保存，确认切换作文？")) return;
       const next = nextVisible[0] ?? null;
@@ -544,16 +561,30 @@ export function BatchReviewPage() {
       setReview(cached);
       setDirty(false);
       setRevisionDialogOpen(false);
+    } else if (!activeId && nextVisible.length > 0) {
+      const next = nextVisible[0]!;
+      const cached = cacheRef.current.get(cacheKey(next.id, next.revision)) ?? null;
+      returningItemRef.current = null;
+      activeIdRef.current = next.id;
+      reviewRef.current = cached;
+      setReturningItem(null);
+      setFailedDetailKey(null);
+      setActiveId(next.id);
+      setReview(cached);
+      setDirty(false);
+      setRevisionDialogOpen(false);
     }
     classFilterRef.current = nextClass;
+    titleFilterRef.current = nextTitle;
     searchRef.current = value;
     setSearch(value);
-    if (nextClass !== classFilter) {
+    if (nextClass !== classFilter || nextTitle !== titleFilter) {
       const empty = new Set<string>();
       selectedExportIdsRef.current = empty;
       setSelectedExportIds(empty);
     }
     setClassFilter(nextClass);
+    setTitleFilter(nextTitle);
   }
 
   function advanceAfterQueueRemoval(reviewId: string) {
@@ -561,9 +592,9 @@ export function BatchReviewPage() {
     const nextQueue = liveQueue.filter(({ id }) => id !== reviewId);
     queueRef.current = nextQueue;
     setQueue(nextQueue);
-    // 若异步提交响应前教师已切班/搜索切换到另一位学生，仅移出已完成项，绝不用旧队列闭包覆盖当前已展示的新学生
+    // 若异步提交响应前教师已切班/切题/搜索切换到另一位学生，仅移出已完成项，绝不用旧队列闭包覆盖当前已展示的新学生
     if (activeIdRef.current !== reviewId) return;
-    const liveVisible = filterVisibleQueue(liveQueue, classFilterRef.current, searchRef.current);
+    const liveVisible = filterVisibleQueue(liveQueue, classFilterRef.current, titleFilterRef.current, searchRef.current);
     const currentIndex = liveVisible.findIndex(({ id }) => id === reviewId);
     const next = currentIndex >= 0
       ? liveVisible[currentIndex + 1] ?? liveVisible[currentIndex - 1] ?? null
@@ -744,6 +775,7 @@ export function BatchReviewPage() {
   async function exportSelected(format: ExportFormat) {
     if (selectedExportIds.size === 0 || exporting || exportListLoading) return;
     const targetClass = classFilterRef.current;
+    const targetTitle = titleFilterRef.current;
     const targetSelected = new Set(selectedExportIds);
     const seqBefore = ++pendingExportSeqRef.current;
     let downloadStarted = false;
@@ -752,7 +784,7 @@ export function BatchReviewPage() {
     setError("");
     try {
       const latestBefore = await apiFetch<Array<ReviewSummaryView | ReviewView>>("/api/reviews?summary=1&scope=pending-export");
-      if (!mountedRef.current || seqBefore !== pendingExportSeqRef.current || classFilterRef.current !== targetClass) {
+      if (!mountedRef.current || seqBefore !== pendingExportSeqRef.current || classFilterRef.current !== targetClass || titleFilterRef.current !== targetTitle) {
         if (mountedRef.current) {
           setError("待导出清单或筛选状态已更新，已取消过期导出，请按最新清单重新操作");
         }
@@ -761,21 +793,21 @@ export function BatchReviewPage() {
       const normalizedBefore = normalizePendingExportItems(latestBefore);
       setReviewed(normalizedBefore);
       const liveSelected = selectedExportIdsRef.current;
-      const filteredBefore = filterReviewsByClass(normalizedBefore, targetClass);
+      const filteredBefore = filterReviewsByTitle(filterReviewsByClass(normalizedBefore, targetClass), targetTitle);
       const selectedItems = filteredBefore.filter(({ id }) => targetSelected.has(id) && liveSelected.has(id));
       if (selectedItems.some((item) => "summarySyncPending" in item && Boolean(item.summarySyncPending))) {
         setError("历史批改摘要正在同步导出资格，请刷新页面后再导出所选作文");
         return;
       }
-      const freshIds = selectedItems
-        .filter((item) => exportEligibility(item).eligible)
-        .map(({ id }) => id);
+      const eligibleSelected = selectedItems.filter((item) => exportEligibility(item).eligible);
+      const freshIds = eligibleSelected.map(({ id }) => id);
       if (freshIds.length === 0) {
         setError("所选记录当前已无可导出的已复核作文");
         return;
       }
+      const expectedRevisions = new Map(eligibleSelected.map((item) => [item.id, item.revision]));
       downloadStarted = true;
-      await downloadReviewArchive(freshIds, format);
+      await downloadReviewArchive(freshIds, format, { expectedRevisions });
       const seqAfter = ++pendingExportSeqRef.current;
       setExportListLoading(false);
       const latestAfter = await apiFetch<Array<ReviewSummaryView | ReviewView>>("/api/reviews?summary=1&scope=pending-export");
@@ -799,6 +831,7 @@ export function BatchReviewPage() {
   async function exportAllReviewed(format: ExportFormat) {
     if (exporting || exportListLoading) return;
     const targetClass = classFilterRef.current;
+    const targetTitle = titleFilterRef.current;
     const seqBefore = ++pendingExportSeqRef.current;
     let downloadStarted = false;
     setExportListLoading(false);
@@ -807,7 +840,7 @@ export function BatchReviewPage() {
     try {
       // 一键导出前强制拉取服务端最新待导出集合；若重取期间清单已刷新变更或请求失败，立即中止导出（归档调用 0 次）
       const latestBefore = await apiFetch<Array<ReviewSummaryView | ReviewView>>("/api/reviews?summary=1&scope=pending-export");
-      if (!mountedRef.current || seqBefore !== pendingExportSeqRef.current || classFilterRef.current !== targetClass) {
+      if (!mountedRef.current || seqBefore !== pendingExportSeqRef.current || classFilterRef.current !== targetClass || titleFilterRef.current !== targetTitle) {
         if (mountedRef.current) {
           setError("待导出清单或筛选状态已更新，已取消过期导出，请按最新清单重新操作");
         }
@@ -815,20 +848,20 @@ export function BatchReviewPage() {
       }
       const normalizedBefore = normalizePendingExportItems(latestBefore);
       setReviewed(normalizedBefore);
-      const filteredBefore = filterReviewsByClass(normalizedBefore, targetClass);
+      const filteredBefore = filterReviewsByTitle(filterReviewsByClass(normalizedBefore, targetClass), targetTitle);
       if (filteredBefore.some((item) => "summarySyncPending" in item && Boolean(item.summarySyncPending))) {
         setError("历史批改摘要正在同步导出资格，请刷新页面后再一键导出");
         return;
       }
-      const freshIds = filteredBefore
-        .filter((item) => exportEligibility(item).eligible)
-        .map(({ id }) => id);
+      const eligibleItems = filteredBefore.filter((item) => exportEligibility(item).eligible);
+      const freshIds = eligibleItems.map(({ id }) => id);
       if (freshIds.length === 0) {
         setError("当前筛选下没有可导出的已复核作文");
         return;
       }
+      const expectedRevisions = new Map(eligibleItems.map((item) => [item.id, item.revision]));
       downloadStarted = true;
-      await downloadReviewArchive(freshIds, format);
+      await downloadReviewArchive(freshIds, format, { expectedRevisions });
       const seqAfter = ++pendingExportSeqRef.current;
       setExportListLoading(false);
       const latestAfter = await apiFetch<Array<ReviewSummaryView | ReviewView>>("/api/reviews?summary=1&scope=pending-export");
@@ -866,13 +899,17 @@ export function BatchReviewPage() {
       {error ? <ErrorBanner message={error} /> : null}
       {revisionNotice ? <div className="revision-job-notice" role="status">{revisionNotice}</div> : null}
       {view === "export" ? <section className="batch-export-view">
-        <ClassFilter items={[...queue, ...reviewed]} value={classFilter} onChange={(value) => updateSearch(search, value)} />
+        <div className="history-filters">
+          <ClassFilter items={[...queue, ...reviewed]} value={classFilter} onChange={(value) => updateSearch(search, value, titleFilter)} />
+          <TitleFilter items={[...queue, ...reviewed]} value={titleFilter} onChange={(value) => updateSearch(search, classFilter, value)} />
+        </div>
         <div className="batch-export-actions"><span>已选择 {selectedExportIds.size} 篇</span><div className="batch-export-action-buttons"><div className="batch-export-command"><span>导出所选作文</span><ExportMenu ariaLabel="导出所选作文" disabled={selectedExportable.length === 0 || exporting || exportListLoading} disabledReason={selectedExportIds.size > 0 && selectedExportable.length === 0 ? "所选记录没有可导出的新格式" : undefined} busy={exporting} onExport={exportSelected} /></div><div className="batch-export-command"><span>一键导出已复核（{pendingExportSyncing ? 0 : exportableReviewed.length}）</span><ExportMenu ariaLabel="导出全部已复核" disabled={exportableReviewed.length === 0 || exporting || exportListLoading || pendingExportSyncing} disabledReason={pendingExportSyncing ? "历史批改摘要正在同步导出资格，请刷新页面后再一键导出" : undefined} busy={exporting} onExport={exportAllReviewed} /></div></div></div>
         <ReviewExportList reviews={filteredReviewed} selectedIds={selectedExportIds} disabled={exporting || exportListLoading} onToggle={(id) => { if (exporting || exportListLoading) return; setSelectedExportIds((current) => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); selectedExportIdsRef.current = next; return next; }); }} onReturnToReview={(id) => { if (exporting || exportListLoading) return; const target = reviewed.find((item) => item.id === id); if (!target) return; if (dirty && !window.confirm("当前修改尚未审核保存，确认切换作文？")) return; const meta: ReviewQueueItemView = { id: target.id, studentName: target.studentName, className: target.className ?? "", title: target.config.title, status: target.status, revision: target.revision, createdAt: target.createdAt }; for (const key of cacheRef.current.keys()) { if (key.startsWith(`${id}:`)) cacheRef.current.delete(key); } const pending = requestsRef.current.get(id); if (pending) { pending.controller.abort(); requestsRef.current.delete(id); } returningItemRef.current = meta; activeIdRef.current = id; reviewRef.current = null; setFailedDetailKey(null); setReturningItem(meta); setActiveId(id); setReview(null); setDirty(false); setError(""); setDetailRetryNonce((current) => current + 1); setView("review"); }} />
       </section> : <div className="batch-review-layout">
         <div className="batch-review-actionbar" role="toolbar" aria-label="审核操作"><span>{paragraphReadiness && !paragraphReadiness.ready ? paragraphReadiness.message : sampleParagraphCountMismatch && currentReview ? <>示范作文段落数不符合题目要求。<Link href={`/reviews?id=${encodeURIComponent(currentReview.id)}`}>前往单篇复核</Link></> : dirty ? "有未确认的修改" : currentReview ? "修改将在审核确认时保存" : ""}</span><div className="batch-review-actionbar-actions"><button ref={revisionButtonRef} type="button" className="button button--danger-quiet" disabled={!currentReview || detailLoading || saving || revisionSubmitting} onClick={openRevisionDialog}>不合适</button><button type="button" className="button button--primary" disabled={!currentReview?.report || detailLoading || saving || revisionSubmitting || sampleParagraphCountMismatch || Boolean(paragraphReadiness && !paragraphReadiness.ready)} onClick={() => void completeReview()}>{saving ? "正在保存并切换…" : "审核通过并进入下一篇"}</button></div></div>
         <aside className="batch-queue" aria-label="待审核作文队列">
-          <ClassFilter items={[...queue, ...reviewed]} value={classFilter} onChange={(value) => updateSearch(search, value)} />
+          <ClassFilter items={[...queue, ...reviewed]} value={classFilter} onChange={(value) => updateSearch(search, value, titleFilter)} />
+          <TitleFilter items={[...queue, ...reviewed]} value={titleFilter} onChange={(value) => updateSearch(search, classFilter, value)} />
           <label>搜索学生姓名<input type="search" aria-label="搜索待审核学生姓名" value={search} onChange={(event) => updateSearch(event.target.value)} /></label>
           <p className="muted">待审核 {queue.length} 篇</p>
           <div className="batch-queue-list">{visibleQueue.map((item, index) => <button type="button" className={item.id === activeId ? "is-active" : ""} key={item.id} disabled={saving || revisionSubmitting} onClick={() => choose(item.id)}><span>{index + 1}</span><b>{item.studentName || "未填写学生"}</b><small>{item.className || "未分类"} · {item.title}</small></button>)}</div>

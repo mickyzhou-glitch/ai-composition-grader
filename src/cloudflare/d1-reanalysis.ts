@@ -128,7 +128,11 @@ function parsedReport(report: string | null): unknown {
 
 function reanalysisMode(row: ReviewRow): AnalysisMode {
   const checkpoint = readStoredOcrCheckpoint(row.ocr_checkpoint, row.image_revision);
-  const requested = checkpoint?.version === 2 && isParagraphEvaluationReport(parsedReport(row.report))
+  const hasReadableV2Checkpoint = checkpoint?.version === 2
+    && checkpoint.pages.length > 0
+    && checkpoint.pages.every((page) => page.readable);
+  const parsed = parsedReport(row.report);
+  const requested = hasReadableV2Checkpoint && (row.report === null || isParagraphEvaluationReport(parsed))
     ? "content_only"
     : "full";
   return analysisModeForCheckpoint(requested, checkpoint);
@@ -203,8 +207,13 @@ function inPlacePlaceholders(values: string[]): string {
 export class D1Reanalysis {
   constructor(private readonly database: D1Database) {}
 
-  async preview(ownerId: string, reviewIds: string[]): Promise<BatchReanalysisPreview> {
+  async preview(
+    ownerId: string,
+    reviewIds: string[],
+    options: { requireSavedFramework?: boolean } = {},
+  ): Promise<BatchReanalysisPreview> {
     if (reviewIds.length === 0) return { matched: [], skipped: [] };
+    const requireSavedFramework = options.requireSavedFramework ?? true;
     const placeholders = inPlacePlaceholders(reviewIds);
     const reviewResult = await this.database.prepare(`
       SELECT reviews.id, reviews.status, reviews.student_name, reviews.config,
@@ -267,7 +276,7 @@ export class D1Reanalysis {
         continue;
       }
       const assignment = latestAssignmentByTitle.get(review.title);
-      if (!assignment) {
+      if (!assignment && requireSavedFramework) {
         skippedItems.push(skipped(reviewId, "FRAMEWORK_NOT_FOUND", review));
         continue;
       }
@@ -276,8 +285,10 @@ export class D1Reanalysis {
         studentName: row.student_name,
         title: review.title,
         expectedRevision: row.revision,
-        assignmentId: assignment.id,
-        assignmentUpdatedAt: asIso(assignment.updated_at),
+        ...(assignment ? {
+          assignmentId: assignment.id,
+          assignmentUpdatedAt: asIso(assignment.updated_at),
+        } : {}),
       });
     }
     return { matched, skipped: skippedItems };
@@ -453,6 +464,9 @@ export class D1Reanalysis {
     const row = await this.readReview(ownerId, item.reviewId);
     const review = this.assertCommitRequestable(row, item);
     if (applyFramework) {
+      if (!item.assignmentId || !item.expectedAssignmentUpdatedAt) {
+        throw new D1ReanalysisError("FRAMEWORK_NOT_FOUND", review);
+      }
       const assignments = preloaded ? preloaded.assignments : await this.readAssignments(ownerId);
       const assignment = this.findAssignment(assignments, review.title);
       if (!assignment || assignment.id !== item.assignmentId || asIso(assignment.updated_at) !== item.expectedAssignmentUpdatedAt) {
@@ -462,7 +476,9 @@ export class D1Reanalysis {
         assignmentConfigSchema.parse(JSON.parse(assignment.config));
       }
     }
-    const assignmentUpdatedAt = applyFramework ? asEpoch(item.expectedAssignmentUpdatedAt) : null;
+    const assignmentUpdatedAt = applyFramework && item.expectedAssignmentUpdatedAt
+      ? asEpoch(item.expectedAssignmentUpdatedAt)
+      : null;
     const mode = reanalysisMode(row!);
     const jobId = crypto.randomUUID();
     const now = Date.now();
@@ -622,7 +638,7 @@ export class D1Reanalysis {
               AND TRIM(title) = TRIM(?)
           )`
       : "";
-    const frameworkBindings = framework ? [item.assignmentId, ownerId, assignmentUpdatedAt, title] : [];
+    const frameworkBindings = framework ? [item.assignmentId!, ownerId, assignmentUpdatedAt, title] : [];
     const summaryTitle = truncateSummaryField(title.trim(), SUMMARY_TITLE_MAX_CHARS);
     return [
       this.database.prepare(`
@@ -712,6 +728,9 @@ export class D1Reanalysis {
     this.assertCommitRequestable(row, item);
     const review = publicReview(row!);
     if (!applyFramework) throw new D1ReanalysisError("REVISION_CONFLICT", review);
+    if (!item.assignmentId || !item.expectedAssignmentUpdatedAt) {
+      throw new D1ReanalysisError("FRAMEWORK_NOT_FOUND", review);
+    }
     const assignment = this.findAssignment(await this.readAssignments(ownerId), review.title);
     if (!assignment || assignment.id !== item.assignmentId || asIso(assignment.updated_at) !== item.expectedAssignmentUpdatedAt) {
       throw new D1ReanalysisError("FRAMEWORK_CHANGED", review);

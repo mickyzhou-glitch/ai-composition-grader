@@ -9,7 +9,7 @@ import { D1ReviewReader } from "../src/cloudflare/d1-review-reader";
 import { D1ReviewWriter } from "../src/cloudflare/d1-review-writer";
 import { ClassRosterValidationError, D1ClassRosters } from "../src/cloudflare/d1-class-rosters";
 import { extractReportSummaryFields } from "../src/cloudflare/review-summary-state";
-import { D1AnalysisJobs, MAX_CLOUD_ANALYSIS_RUN_MS } from "../src/cloudflare/d1-analysis-jobs";
+import { D1AnalysisJobs, isRunningJobExpired, MAX_CLOUD_ANALYSIS_RUN_MS, STAGE_HEARTBEAT_INTERVAL_MS, STAGE_LEASE_MS } from "../src/cloudflare/d1-analysis-jobs";
 import { runCloudMaintenance } from "../src/cloudflare/d1-maintenance";
 import {
   D1Reanalysis,
@@ -32,7 +32,7 @@ import { D1ImageWriter } from "../src/cloudflare/d1-image-writer";
 import { D1SecurityEvents } from "../src/cloudflare/d1-admin-accounts";
 import { handleWorkerAdmin } from "../src/cloudflare/worker-admin-routes";
 import { authenticatedWorkerUser, handleWorkerAuth } from "../src/cloudflare/worker-auth-routes";
-import { isGeminiBaseUrl } from "../src/ai/ai-client-options";
+import { isGeminiBaseUrl, redactAiSecrets } from "../src/ai/ai-client-options";
 import { AiAdapterError, OpenAIReviewAdapter } from "../src/ai/openai-review-adapter";
 import { VisionOcrAdapter } from "../src/ai/vision-ocr-adapter";
 import { CompositionReviewAdapter } from "../src/ai/composition-review-adapter";
@@ -257,6 +257,15 @@ async function configuredApiKey(env: WorkerEnv, encryptedApiKey: string | null, 
 
 const AI_CONNECTION_TEST_TIMEOUT_MS = 30_000;
 const MAX_CONNECTION_TEST_ERROR_BYTES = 16_384;
+const MAX_QUEUE_TRANSIENT_RETRIES = 2;
+const RETRYABLE_QUEUE_UPSTREAM_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+
+function isTransientQueueAiFailure(error: unknown): boolean {
+  return error instanceof AiAdapterError
+    && error.code === "AI_REQUEST_FAILED"
+    && error.upstreamStatus !== undefined
+    && RETRYABLE_QUEUE_UPSTREAM_STATUSES.has(error.upstreamStatus);
+}
 
 class AiConnectionTestError extends Error {
   constructor(readonly detail?: string) {
@@ -265,16 +274,69 @@ class AiConnectionTestError extends Error {
   }
 }
 
-function isGeminiParamCompatibilityError(payload: unknown): boolean {
-  const detail = upstreamErrorDetail(payload, 300) ?? "";
-  return /reasoning_effort|thinking|max_completion_tokens|unknown name/iu.test(detail);
+async function probeGeminiNativeConnection(
+  input: { baseUrl: string; model: string; apiKey: string },
+  messages: unknown[],
+  deadlineAt: number,
+): Promise<void> {
+  const callOnce = async (maxTokens: number) => {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      throw new AiConnectionTestError("连接测试超时（超过 30 秒未响应）");
+    }
+    const client = createWorkerOpenAIClient({
+      apiKey: input.apiKey,
+      baseURL: input.baseUrl,
+      timeout: remaining,
+      maxRetries: 0,
+    });
+    try {
+      return await client.chat.completions.create({
+        model: input.model,
+        messages,
+        reasoning_effort: "low",
+        max_tokens: maxTokens,
+      }) as { choices: Array<{ message: { content: string | null }; finish_reason?: string | null }> };
+    } catch (error) {
+      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+        throw new AiConnectionTestError("连接测试超时（超过 30 秒未响应）");
+      }
+      const status = typeof (error as { status?: unknown })?.status === "number"
+        ? (error as { status: number }).status
+        : undefined;
+      const rawMessage = typeof (error as { error?: { message?: unknown } })?.error?.message === "string"
+        ? (error as { error: { message: string } }).error.message
+        : "";
+      const redacted = redactAiSecrets(rawMessage, input.apiKey).replace(/\s+/gu, " ").trim();
+      const shortDetail = redacted.length > 140 ? `${redacted.slice(0, 140)}…` : redacted;
+      if (status !== undefined) {
+        throw new AiConnectionTestError(shortDetail ? `HTTP ${status}：${shortDetail}` : `HTTP ${status}`);
+      }
+      throw new AiConnectionTestError(shortDetail || undefined);
+    }
+  };
+  let completion = await callOnce(1024);
+  let firstChoice = completion.choices?.[0];
+  if (
+    firstChoice?.finish_reason === "length"
+    && (typeof firstChoice.message?.content !== "string" || !firstChoice.message.content.trim())
+  ) {
+    completion = await callOnce(4096);
+    firstChoice = completion.choices?.[0];
+  }
+  if (typeof firstChoice?.message?.content !== "string" || !firstChoice.message.content.trim()) {
+    throw new AiConnectionTestError(
+      firstChoice?.finish_reason === "length" ? "输出被长度上限截断，未生成可见回复" : "上游返回了空回复",
+    );
+  }
 }
 
 async function testAiConnection(input: { baseUrl: string; model: string; apiKey: string; role: "vision" | "content" }): Promise<void> {
   // A 1×1 PNG verifies that the configured model accepts the same multimodal
   // request shape used by essay analysis, rather than only proving text chat.
   const visionProbe = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-  const hostname = new URL(input.baseUrl).hostname.toLowerCase();
+  const parsedUrl = new URL(input.baseUrl);
+  const hostname = parsedUrl.hostname.toLowerCase();
   const isMiMo = hostname === "api.xiaomimimo.com";
   const isDeepSeek = hostname === "api.deepseek.com";
   const isGemini = isGeminiBaseUrl(input.baseUrl);
@@ -283,7 +345,13 @@ async function testAiConnection(input: { baseUrl: string; model: string; apiKey:
     { type: "text", text: "请确认你能读取图片，只回复 OK" },
   ] }] : [{ role: "user", content: "请只回复 OK" }];
   const deadline = Date.now() + AI_CONNECTION_TEST_TIMEOUT_MS;
-  const sendProbe = async (options: { includeGeminiLowEffort: boolean; geminiTokenCap: number; useMaxTokensForGemini?: boolean }): Promise<Response> => {
+  if (isGemini) {
+    // 无论是 /v1beta 还是 /v1beta/openai，正式批改均通过 createWorkerOpenAIClient 走原生 :streamGenerateContent?alt=sse；
+    // 连接测试直接对齐同一协议与单一 30 秒截止时间，避免非流式兼容口卡满 30 秒中止而错失原生流探针。
+    await probeGeminiNativeConnection(input, messages, deadline);
+    return;
+  }
+  const sendProbe = async (): Promise<Response> => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new AiConnectionTestError("连接测试超时（超过 30 秒未响应）");
     try {
@@ -294,14 +362,7 @@ async function testAiConnection(input: { baseUrl: string; model: string; apiKey:
           model: input.model,
           messages,
           ...(isDeepSeek ? { thinking: { type: "disabled" } } : {}),
-          ...(isGemini && options.includeGeminiLowEffort ? { reasoning_effort: "low" } : {}),
-          ...(isGemini
-            ? (options.useMaxTokensForGemini
-              ? { max_tokens: options.geminiTokenCap }
-              : { max_completion_tokens: options.geminiTokenCap })
-            : isMiMo
-              ? { max_completion_tokens: 256 }
-              : { max_tokens: 64 }),
+          ...(isMiMo ? { max_completion_tokens: 256 } : { max_tokens: 64 }),
         }),
         signal: AbortSignal.timeout(remaining),
       });
@@ -313,45 +374,15 @@ async function testAiConnection(input: { baseUrl: string; model: string; apiKey:
     }
   };
 
-  let usedCompatFallback = false;
-  let response = await sendProbe({ includeGeminiLowEffort: true, geminiTokenCap: 1024 });
-  let errorPayload: unknown;
+  const response = await sendProbe();
   if (!response.ok) {
-    errorPayload = await readBoundedJson(response, MAX_CONNECTION_TEST_ERROR_BYTES);
-    if (isGemini && response.status === 400 && isGeminiParamCompatibilityError(errorPayload)) {
-      usedCompatFallback = true;
-      errorPayload = undefined;
-      response = await sendProbe({ includeGeminiLowEffort: false, geminiTokenCap: 1024, useMaxTokensForGemini: true });
-      if (!response.ok) {
-        errorPayload = await readBoundedJson(response, MAX_CONNECTION_TEST_ERROR_BYTES);
-      }
-    }
-  }
-  if (!response.ok) {
+    const errorPayload = await readBoundedJson(response, MAX_CONNECTION_TEST_ERROR_BYTES);
     const detail = upstreamErrorDetail(errorPayload, 140, input.apiKey);
     throw new AiConnectionTestError(detail ? `HTTP ${response.status}：${detail}` : `HTTP ${response.status}`);
   }
   type ProbeChoice = { message?: { content?: unknown }; finish_reason?: unknown };
-  let payload = await response.json() as { choices?: ProbeChoice[] };
-  let firstChoice = payload.choices?.[0];
-  if (
-    isGemini
-    && firstChoice?.finish_reason === "length"
-    && (typeof firstChoice.message?.content !== "string" || !firstChoice.message.content.trim())
-  ) {
-    const retryResponse = await sendProbe({
-      includeGeminiLowEffort: !usedCompatFallback,
-      geminiTokenCap: 4096,
-      useMaxTokensForGemini: usedCompatFallback,
-    });
-    if (!retryResponse.ok) {
-      const retryErrorPayload = await readBoundedJson(retryResponse, MAX_CONNECTION_TEST_ERROR_BYTES);
-      const detail = upstreamErrorDetail(retryErrorPayload, 140, input.apiKey);
-      throw new AiConnectionTestError(detail ? `HTTP ${retryResponse.status}：${detail}` : `HTTP ${retryResponse.status}`);
-    }
-    payload = await retryResponse.json() as { choices?: ProbeChoice[] };
-    firstChoice = payload.choices?.[0];
-  }
+  const payload = await response.json() as { choices?: ProbeChoice[] };
+  const firstChoice = payload.choices?.[0];
   if (typeof firstChoice?.message?.content !== "string" || !firstChoice.message.content.trim()) {
     throw new AiConnectionTestError(
       firstChoice?.finish_reason === "length" ? "输出被长度上限截断，未生成可见回复" : "上游返回了空回复",
@@ -862,13 +893,16 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     if (url.pathname === "/api/reviews/batch-reanalysis/preview" && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
       let reviewIds: string[];
+      let requireSavedFramework: boolean | undefined;
       try {
-        reviewIds = batchReanalysisPreviewInputSchema.parse(await request.json()).reviewIds;
+        ({ reviewIds, requireSavedFramework } = batchReanalysisPreviewInputSchema.parse(await request.json()));
       } catch (error) {
         return apiError("VALIDATION_ERROR", "请求参数无效", 400, validationErrorDetails(error));
       }
       try {
-        const data = await new D1Reanalysis(env.DB).preview(user.id, reviewIds);
+        const data = await new D1Reanalysis(env.DB).preview(user.id, reviewIds, {
+          ...(requireSavedFramework !== undefined ? { requireSavedFramework } : {}),
+        });
         return Response.json({ ok: true, data }, { headers: { "cache-control": "no-store" } });
       } catch (error) {
         return reanalysisFailure(error);
@@ -931,7 +965,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
       const reviewId = decodeURIComponent(reviewMatch[1]);
       const paths = await new D1ReviewWriter(env.DB).deleteReview(user.id, reviewId);
       if (!paths) return apiError("REVIEW_NOT_FOUND", "批改记录不存在", 404);
-      const keys = [...new Set(paths.filter((path) => /^images\/[^/\\\0]+$/u.test(path)).map((path) => `users/${user.id}/reviews/${reviewId}/${path}`))];
+      const keys = [...new Set(paths.filter((path) => /^(?:images|pdf)\/[^/\\\0]+$/u.test(path)).map((path) => `users/${user.id}/reviews/${reviewId}/${path}`))];
       if (keys.length > 0) await env.FILES.delete(keys);
       return Response.json({ ok: true, data: { deleted: true } });
     }
@@ -1269,6 +1303,8 @@ const worker = {
         || cleaned.loginChallengesDeleted > 0
         || cleaned.sessionsDeleted > 0
         || cleaned.loginAttemptsDeleted > 0
+        || cleaned.securityEventsDeleted > 0
+        || cleaned.supersededJobsDeleted > 0
       ) {
         console.info(JSON.stringify({ event: "cloud_maintenance_cleanup", ...cleaned }));
       }
@@ -1283,8 +1319,8 @@ const worker = {
     for (const message of batch.messages) {
       const job = await env.DB.prepare(`
         SELECT analysis_jobs.id, analysis_jobs.review_id, analysis_jobs.owner_id,
-          analysis_jobs.mode, analysis_jobs.teacher_guidance, analysis_jobs.status,
-          analysis_jobs.created_at, analysis_jobs.started_at, reviews.config,
+          analysis_jobs.mode, analysis_jobs.attempt, analysis_jobs.available_at, analysis_jobs.teacher_guidance, analysis_jobs.status,
+          analysis_jobs.created_at, analysis_jobs.started_at, analysis_jobs.lease_expires_at, reviews.config,
           reviews.student_name, reviews.image_revision, reviews.report
         FROM analysis_jobs INNER JOIN reviews ON reviews.id = analysis_jobs.review_id
         WHERE analysis_jobs.id = ? AND analysis_jobs.status IN ('queued', 'running')
@@ -1293,9 +1329,12 @@ const worker = {
         review_id: string;
         owner_id: string;
         mode: "full" | "content_only";
+        attempt?: number | null;
+        available_at?: number | null;
         status: "queued" | "running";
         created_at: number;
         started_at: number | null;
+        lease_expires_at?: number | null;
         teacher_guidance: string | null;
         config: string;
         student_name: string;
@@ -1304,7 +1343,7 @@ const worker = {
       }>();
       if (!job) { message.ack(); continue; }
       if (job.status === "running") {
-        if ((job.started_at ?? job.created_at) <= Date.now() - MAX_CLOUD_ANALYSIS_RUN_MS) {
+        if (isRunningJobExpired(job)) {
           await new D1AnalysisJobs(env.DB).recoverExpired(Date.now(), { ownerId: job.owner_id, reviewId: job.review_id });
           message.ack();
         } else {
@@ -1314,12 +1353,22 @@ const worker = {
         }
         continue;
       }
+      const nowBeforeClaim = Date.now();
+      if (typeof job.available_at === "number" && job.available_at > nowBeforeClaim) {
+        const waitSeconds = Math.max(1, Math.min(300, Math.ceil((job.available_at - nowBeforeClaim) / 1_000)));
+        message.retry({ delaySeconds: waitSeconds });
+        continue;
+      }
+      const expectedAttempt = Math.max(0, Math.trunc(job.attempt ?? 0));
       const startedAt = Date.now();
       try {
+        const claimNow = Date.now();
+        const hardDeadlineAt = claimNow + MAX_CLOUD_ANALYSIS_RUN_MS;
+        const nextLease = (nowMs = Date.now()) => Math.min(hardDeadlineAt, nowMs + STAGE_LEASE_MS);
         const claim = await env.DB.prepare(`
-          UPDATE analysis_jobs SET status = 'running', started_at = ?
-          WHERE id = ? AND status = 'queued'
-        `).bind(Date.now(), job.id).run();
+          UPDATE analysis_jobs SET status = 'running', started_at = ?, lease_expires_at = ?
+          WHERE id = ? AND status = 'queued' AND COALESCE(attempt, 0) = ? AND COALESCE(available_at, 0) <= ?
+        `).bind(claimNow, nextLease(claimNow), job.id, expectedAttempt, claimNow).run();
         if (claim.meta.changes !== 1) { message.retry({ delaySeconds: 60 }); continue; }
         console.info(JSON.stringify({ event: "analysis_started", jobId: job.id }));
         const settings = createWorkerAiSettingsSource(env);
@@ -1390,8 +1439,8 @@ const worker = {
           analyzeText: (input) => logStep("generate_review", () => content.analyzeText(input)),
           updateStage: async (jobId, stage) => {
             const result = await env.DB.prepare(
-              "UPDATE analysis_jobs SET progress_stage = ? WHERE id = ? AND status = 'running'",
-            ).bind(stage, jobId).run();
+              "UPDATE analysis_jobs SET progress_stage = ?, lease_expires_at = ? WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?",
+            ).bind(stage, nextLease(Date.now()), jobId, expectedAttempt).run();
             if (result.meta.changes !== 1) throw new CloudAnalysisConflictError("ANALYSIS_CONFLICT");
             console.info(JSON.stringify({ event: "analysis_stage", jobId, stage, elapsedMs: Date.now() - startedAt }));
           },
@@ -1399,15 +1448,74 @@ const worker = {
           saveUnreadable: (currentJob, checkpoint) =>
             logStep("save_unreadable", () => saveUnreadableResult(env.DB, currentJob, checkpoint.ocrRevision)),
         });
-        await pipeline.run(pipelineJob);
+        let heartbeatStopped = false;
+        let heartbeatInFlight: Promise<unknown> | null = null;
+        const heartbeatTimer = setInterval(() => {
+          if (heartbeatStopped || heartbeatInFlight) return;
+          const nowMs = Date.now();
+          if (nowMs >= hardDeadlineAt) return;
+          heartbeatInFlight = env.DB.prepare(
+            "UPDATE analysis_jobs SET lease_expires_at = ? WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?",
+          ).bind(nextLease(nowMs), job.id, expectedAttempt).run()
+            .catch(() => undefined)
+            .finally(() => { heartbeatInFlight = null; });
+        }, STAGE_HEARTBEAT_INTERVAL_MS);
+        heartbeatTimer.unref?.();
+        try {
+          await pipeline.run(pipelineJob);
+        } finally {
+          heartbeatStopped = true;
+          clearInterval(heartbeatTimer);
+          if (heartbeatInFlight) await heartbeatInFlight;
+        }
         console.info(JSON.stringify({ event: "analysis_completed", jobId: job.id, elapsedMs: Date.now() - startedAt }));
       } catch (error) {
+        if (
+          isTransientQueueAiFailure(error)
+          && typeof message.retry === "function"
+          && expectedAttempt < MAX_QUEUE_TRANSIENT_RETRIES
+        ) {
+          const delaySeconds = (expectedAttempt + 1) * 30;
+          const nextAvailableAt = Date.now() + delaySeconds * 1_000;
+          const requeue = await env.DB.prepare(`
+            UPDATE analysis_jobs
+            SET status = 'queued',
+                attempt = ?,
+                available_at = ?,
+                started_at = NULL,
+                lease_expires_at = NULL,
+                mode = CASE
+                  WHEN progress_stage IN ('generating_review', 'mapping_annotations', 'validating_result', 'saving_result')
+                    AND EXISTS (
+                      SELECT 1 FROM reviews
+                      WHERE reviews.id = analysis_jobs.review_id
+                        AND reviews.owner_id = analysis_jobs.owner_id
+                        AND json_valid(reviews.ocr_checkpoint) = 1
+                        AND json_extract(reviews.ocr_checkpoint, '$.version') = 2
+                        AND json_extract(reviews.ocr_checkpoint, '$.sourceRevision') = reviews.image_revision
+                    ) THEN 'content_only'
+                  ELSE mode
+                END
+            WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?
+          `).bind(expectedAttempt + 1, nextAvailableAt, job.id, expectedAttempt).run();
+          if ((requeue.meta?.changes ?? 0) === 1) {
+            console.warn(JSON.stringify({
+              event: "analysis_transient_retry_scheduled",
+              jobId: job.id,
+              attempt: expectedAttempt + 1,
+              delaySeconds,
+              elapsedMs: Date.now() - startedAt,
+            }));
+            message.retry({ delaySeconds });
+            continue;
+          }
+        }
         const code = analysisFailureCode(error);
         const now = Date.now();
         const detail = sanitizeAnalysisDetail(error instanceof Error ? error.message : "");
         await env.DB.batch([
           env.DB.prepare("UPDATE reviews SET status = 'failed', analysis_run_id = NULL, updated_at = ?, summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':failed:' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)) END WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND status = 'analyzing'").bind(now, job.review_id, job.owner_id, job.id),
-          env.DB.prepare("UPDATE analysis_jobs SET status = 'failed', error_code = ?, finished_at = ?, message = CASE WHEN instr(COALESCE(message, ''), ?) = 1 THEN message ELSE ? END WHERE id = ? AND status = 'running'").bind(code, now, ANALYSIS_JOB_METADATA_PREFIX, detail, job.id),
+          env.DB.prepare("UPDATE analysis_jobs SET status = 'failed', error_code = ?, lease_expires_at = NULL, finished_at = ?, message = CASE WHEN instr(COALESCE(message, ''), ?) = 1 THEN message ELSE ? END WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?").bind(code, now, ANALYSIS_JOB_METADATA_PREFIX, detail, job.id, expectedAttempt),
         ]);
         console.warn(JSON.stringify({ event: "analysis_failed", jobId: job.id, code, elapsedMs: Date.now() - startedAt }));
       }
@@ -1464,7 +1572,7 @@ export async function savePipelineResult(
       annotation.category, annotation.anchorText, annotation.comment, annotation.isHighlight ? 1 : 0,
       ...savedGuardBindings,
     )),
-    database.prepare(`UPDATE analysis_jobs SET status = 'succeeded', finished_at = ?
+    database.prepare(`UPDATE analysis_jobs SET status = 'succeeded', lease_expires_at = NULL, finished_at = ?
       WHERE id = ? AND status = 'running' AND ${savedGuard}`)
       .bind(now, job.id, ...savedGuardBindings),
   ];
@@ -1491,7 +1599,7 @@ export async function saveUnreadableResult(
         AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running')
     `).bind(ocrRevision, ocrRevision, now, job.reviewId, job.ownerId, job.id, job.imageRevision, ocrRevision, job.id),
     database.prepare(`
-      UPDATE analysis_jobs SET status = 'succeeded', progress_stage = 'saving_result', finished_at = ?
+      UPDATE analysis_jobs SET status = 'succeeded', progress_stage = 'saving_result', lease_expires_at = NULL, finished_at = ?
       WHERE id = ? AND status = 'running' AND EXISTS (
         SELECT 1 FROM reviews WHERE id = ? AND owner_id = ? AND analysis_run_id IS NULL
           AND image_revision = ? AND status = 'needs_better_images'

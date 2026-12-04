@@ -868,7 +868,9 @@ describe("BatchReviewPage", () => {
 
     await waitFor(() => expect(screen.getByRole("button", { name: "已复核待导出清单 (0)" })).toBeVisible());
     expect(screen.getByText("还没有已复核待导出作文")).toBeVisible();
-    expect(reviewExports.batch).toHaveBeenCalledWith(["review-1"], "docx");
+    expect(reviewExports.batch).toHaveBeenCalledWith(["review-1"], "docx", {
+      expectedRevisions: new Map([["review-1", 1]]),
+    });
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === "/api/reviews?summary=1&scope=pending-export").length).toBeGreaterThanOrEqual(3);
   });
 
@@ -896,7 +898,9 @@ describe("BatchReviewPage", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("导出失败");
     expect(screen.getByRole("checkbox", { name: "选择张小明的作文导出" })).toBeChecked();
-    expect(reviewExports.batch).toHaveBeenCalledWith(["review-1"], "pdf");
+    expect(reviewExports.batch).toHaveBeenCalledWith(["review-1"], "pdf", {
+      expectedRevisions: new Map([["review-1", 1]]),
+    });
   });
 
   it("切换至未预读的第 4 篇且详情慢响应时，立即收起旧编辑器并禁用通过/退回，绝不误审第 1 篇", async () => {
@@ -1698,7 +1702,9 @@ describe("BatchReviewPage", () => {
     await user.click(screen.getByRole("button", { name: "导出全部已复核" }));
     await user.click(screen.getByRole("menuitem", { name: "PDF" }));
 
-    await waitFor(() => expect(reviewExports.batch).toHaveBeenCalledWith(["review-1", "review-2"], "pdf"));
+    await waitFor(() => expect(reviewExports.batch).toHaveBeenCalledWith(["review-1", "review-2"], "pdf", {
+      expectedRevisions: new Map([["review-1", 1], ["review-2", 3]]),
+    }));
   });
 
   it("待导出清单多次刷新响应乱序到达时，导出完成后的新空列表 (0) 绝不被较早发出的迟到响应盖回 (1)", async () => {
@@ -1761,7 +1767,9 @@ describe("BatchReviewPage", () => {
     // 启动一键导出（第 3 次请求核验通过后进入 downloadReviewArchive 等待）
     await user.click(screen.getByRole("button", { name: "导出全部已复核" }));
     await user.click(screen.getByRole("menuitem", { name: "PDF" }));
-    await waitFor(() => expect(reviewExports.batch).toHaveBeenCalledWith(["review-1"], "pdf"));
+    await waitFor(() => expect(reviewExports.batch).toHaveBeenCalledWith(["review-1"], "pdf", {
+      expectedRevisions: new Map([["review-1", 1]]),
+    }));
 
     // 导出尚未完成时点击顶部清单标签触发第 4 次请求（慢响应），随后导出完成触发第 5 次请求并立即返回 []
     await user.click(screen.getByRole("button", { name: "已复核待导出清单 (1)" }));
@@ -1856,6 +1864,132 @@ describe("BatchReviewPage", () => {
 
       view.unmount();
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("支持从 URL 查询参数初始化班级与作文题目筛选，并同步过滤待审核队列与待导出清单", async () => {
+    window.history.replaceState({}, "", "/reviews/batch?class=%E5%85%AD%EF%BC%881%EF%BC%89%E7%8F%AD&title=%E6%98%A5%E6%B8%B8%E8%AE%B0");
+    try {
+      const queueItems = [
+        { ...queueItem("r-1", "甲同学", 1), className: "六（1）班", title: "为自己鼓掌" },
+        { ...queueItem("r-2", "乙同学", 1), className: "六（1）班", title: "春游记" },
+        { ...queueItem("r-3", "丙同学", 1), className: "六（2）班", title: "春游记" },
+      ];
+      const detailsMap = new Map(queueItems.map((item) => [
+        item.id,
+        {
+          ...detail(item.id, item.studentName, item.revision, paragraphReport),
+          className: item.className,
+          config: { ...detail(item.id, item.studentName, item.revision, paragraphReport).config, title: item.title },
+        },
+      ]));
+      const exportedPending = [
+        {
+          id: "exp-1",
+          status: "ready_for_review",
+          studentName: "丁同学",
+          className: "六（1）班",
+          config: { title: "春游记" },
+          revision: 2,
+          createdAt: "2026-08-22T01:00:00.000Z",
+          updatedAt: "2026-08-22T02:00:00.000Z",
+          teacherReviewedAt: "2026-08-22T02:00:00.000Z",
+          hasReport: true,
+          isLegacyReport: false,
+          grade: "A",
+          hasPdf: false,
+          pdfFilename: null,
+          exportEligibility: { eligible: true },
+        },
+        {
+          id: "exp-2",
+          status: "ready_for_review",
+          studentName: "戊同学",
+          className: "六（1）班",
+          config: { title: "为自己鼓掌" },
+          revision: 2,
+          createdAt: "2026-08-22T01:00:00.000Z",
+          updatedAt: "2026-08-22T02:00:00.000Z",
+          teacherReviewedAt: "2026-08-22T02:00:00.000Z",
+          hasReport: true,
+          isLegacyReport: false,
+          grade: "A",
+          hasPdf: false,
+          pdfFilename: null,
+          exportEligibility: { eligible: true },
+        },
+      ];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url === "/api/reviews/review-queue") return Response.json({ ok: true, data: queueItems });
+        if (isPendingExportUrl(url)) return Response.json({ ok: true, data: exportedPending });
+        const detailMatch = /^\/api\/reviews\/([^/?]+)$/u.exec(url);
+        if (detailMatch) {
+          const hit = detailsMap.get(decodeURIComponent(detailMatch[1]!));
+          if (hit) return Response.json({ ok: true, data: hit });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const user = userEvent.setup();
+      render(<BatchReviewPage />);
+
+      // URL 已预筛为 六（1）班 + 春游记，仅乙同学命中当前待审队列
+      expect(await screen.findByRole("heading", { name: "乙同学" })).toBeVisible();
+      const sidebar = screen.getByLabelText("待审核作文队列");
+      expect(within(sidebar).queryByText("甲同学")).not.toBeInTheDocument();
+      expect(within(sidebar).queryByText("丙同学")).not.toBeInTheDocument();
+
+      // 切到待导出清单，同样只显示 六（1）班 + 春游记 下的丁同学
+      await user.click(screen.getByRole("button", { name: "已复核待导出清单 (2)" }));
+      expect(await screen.findByText("丁同学")).toBeVisible();
+      expect(screen.queryByText("戊同学")).not.toBeInTheDocument();
+
+      // 在待导出清单将「作文题目」切回全部题目，戊同学立即显示
+      await user.selectOptions(screen.getByLabelText("作文题目"), "all");
+      expect(await screen.findByText("戊同学")).toBeVisible();
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
+  it("兼容首页 200 字截断题目筛选，且从空命中筛选切回全部题目时自动选中首篇待审作文", async () => {
+    const fullLongTitle = `${"春风吹绿江南岸".repeat(30)}全文完`;
+    const truncatedSummaryTitle = `${Array.from(fullLongTitle).slice(0, 199).join("")}…`;
+    window.history.replaceState({}, "", `/reviews/batch?title=${encodeURIComponent("不存在的题目")}`);
+    try {
+      const queueItems = [
+        { ...queueItem("r-long", "赵同学", 1), className: "六（1）班", title: fullLongTitle },
+      ];
+      const itemDetail = {
+        ...detail("r-long", "赵同学", 1, paragraphReport),
+        className: "六（1）班",
+        config: { ...detail("r-long", "赵同学", 1, paragraphReport).config, title: fullLongTitle },
+      };
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url === "/api/reviews/review-queue") return Response.json({ ok: true, data: queueItems });
+        if (isPendingExportUrl(url)) return Response.json({ ok: true, data: [] });
+        if (url === "/api/reviews/r-long") return Response.json({ ok: true, data: itemDetail });
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const user = userEvent.setup();
+      const firstRender = render(<BatchReviewPage />);
+
+      // 初始筛选无命中记录，切回「全部题目」后自动选中首篇赵同学并加载详情
+      await screen.findByRole("heading", { name: "待审核队列已完成" });
+      await user.selectOptions(screen.getByLabelText("作文题目"), "all");
+      expect(await screen.findByRole("heading", { name: "赵同学" })).toBeVisible();
+      firstRender.unmount();
+
+      // 首页透传 200 字截断 summary_title 时，能准确命中队列中的完整长标题
+      window.history.replaceState({}, "", `/reviews/batch?title=${encodeURIComponent(truncatedSummaryTitle)}`);
+      render(<BatchReviewPage />);
+      expect(await screen.findByRole("heading", { name: "赵同学" })).toBeVisible();
+    } finally {
+      window.history.replaceState({}, "", "/");
     }
   });
 });

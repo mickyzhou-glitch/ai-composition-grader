@@ -1546,4 +1546,34 @@ describe("ReanalysisRepository requestRevision", () => {
       status: "ready_for_review",
     });
   });
+
+  it("本地 SQLite 对齐 D1：requireSavedFramework=false 支持无已存模板失败重批，且首次正文失败（report=null）保留可读 v2 OCR 走 content_only", () => {
+    opened.sqlite.prepare(`
+      UPDATE reviews SET status = 'failed', report = NULL, revision = 1, image_revision = 1, ocr_checkpoint = ?
+      WHERE id = 'review-1'
+    `).run(JSON.stringify({
+      version: 2,
+      ocrRevision: 1,
+      sourceRevision: 1,
+      editedAt: null,
+      pages: [{ pageIndex: 0, text: "已识别正文", readable: true, warnings: [], blocks: [{ text: "已识别正文", x: 0.1, y: 0.1, width: 0.5, height: 0.1 }] }],
+      paragraphs: [{ id: "paragraph-1", paragraphIndex: 0, text: "已识别正文", segments: [{ pageIndex: 0, text: "已识别正文", x: 0.1, y: 0.1, width: 0.5, height: 0.1 }] }],
+    }));
+
+    expect(repository.preview(OWNER, ["review-1"]).skipped).toMatchObject([{ code: "FRAMEWORK_NOT_FOUND" }]);
+
+    const relaxed = repository.preview(OWNER, ["review-1"], { requireSavedFramework: false });
+    expect(relaxed.skipped).toEqual([]);
+    expect(relaxed.matched).toEqual([{
+      reviewId: "review-1",
+      studentName: "艾绮",
+      title: "My  Essay",
+      expectedRevision: 1,
+    }]);
+
+    const committed = repository.commitBatch(OWNER, [{ reviewId: "review-1", expectedRevision: 1 }]);
+    expect(committed.submitted).toHaveLength(1);
+    const job = opened.sqlite.prepare("SELECT mode FROM analysis_jobs WHERE id = ?").get(committed.submitted[0]!.jobId) as { mode: string };
+    expect(job.mode).toBe("content_only");
+  });
 });

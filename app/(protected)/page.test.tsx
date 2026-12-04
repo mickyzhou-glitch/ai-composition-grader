@@ -584,7 +584,7 @@ describe("历史首页", () => {
         if (url.startsWith("/api/reviews?summary=1")) {
           return json([analyzing, settled]);
         }
-        if (url === "/api/reviews?ids=review-analyzing") {
+        if (url === "/api/reviews?ids=review-analyzing&summary=1") {
           return json([{
             ...exportableReview,
             id: "review-analyzing",
@@ -603,7 +603,7 @@ describe("历史首页", () => {
 
       await vi.advanceTimersByTimeAsync(4_100);
 
-      await waitFor(() => expect(requestedUrls).toContain("/api/reviews?ids=review-analyzing"));
+      await waitFor(() => expect(requestedUrls).toContain("/api/reviews?ids=review-analyzing&summary=1"));
       expect(requestedUrls.filter((url) => url.startsWith("/api/reviews?summary=1"))).toHaveLength(1);
       expect(screen.getByText("学生：陈同学")).toBeVisible();
     } finally {
@@ -928,16 +928,9 @@ describe("历史首页", () => {
 
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         const url = String(input);
-        if (url === "/api/reviews?ids=an-1") {
+        if (url === "/api/reviews?ids=an-1&summary=1") {
           transitioned = true;
-          return json([{
-            ...review,
-            id: "an-1",
-            status: "failed",
-            report: null,
-            studentName: "周虚构",
-            config: { title: "成长的一刻" },
-          }]);
+          return json([failedSummary]);
         }
         const parsed = new URL(url, "https://example.test");
         const statusParam = parsed.searchParams.get("status") ?? "";
@@ -1373,5 +1366,60 @@ describe("历史首页", () => {
     await user.click(screen.getByRole("button", { name: "一键复制未交名单" }));
     expect(await screen.findByRole("button", { name: "已复制未交名单 ✓" })).toBeInTheDocument();
     expect(await navigator.clipboard.readText()).toBe("六（1）班《为自己鼓掌》未交名单（2人）：王语桐、陈子墨");
+    expect(screen.getByRole("link", { name: "开始批量审核" })).toHaveAttribute(
+      "href",
+      "/reviews/batch?class=%E5%85%AD%EF%BC%881%EF%BC%89%E7%8F%AD&title=%E4%B8%BA%E8%87%AA%E5%B7%B1%E9%BC%93%E6%8E%8C",
+    );
+  });
+
+  it("内置题目或无已存模板的失败作文可通过 requireSavedFramework=false 一键重批，且 v2 卡片展示逐段批改文案", async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+    const commitBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/api/reviews?summary=1")) {
+        return json([
+          { ...exportableReview, id: "v2-ready", studentName: "陈雅琪", teacherReviewedAt: null },
+          { ...review, id: "preset-failed", status: "failed", report: null, studentName: "王一帆", revision: 2, config: { title: "为自己鼓掌" } },
+        ]);
+      }
+      if (url === "/api/reviews/batch-reanalysis/preview" && init?.method === "POST") {
+        previewBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return json({
+          matched: [{ reviewId: "preset-failed", studentName: "王一帆", title: "为自己鼓掌", expectedRevision: 2 }],
+          skipped: [],
+        });
+      }
+      if (url === "/api/reviews/batch-reanalysis" && init?.method === "POST") {
+        commitBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return json({
+          submitted: [{ reviewId: "preset-failed", jobId: "job-preset-1", revision: 3 }],
+          skipped: [],
+        });
+      }
+      if (url === "/api/reviews/preset-failed/analyze/status") {
+        return json({
+          job: {
+            id: "job-preset-1",
+            reviewId: "preset-failed",
+            status: "succeeded",
+            progressStage: "saving_result",
+            message: null,
+            detail: null,
+            createdAt: "2026-08-22T09:30:00.000Z",
+            finishedAt: "2026-08-22T09:31:00.000Z",
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const user = userEvent.setup();
+    render(<Home />);
+    expect(await screen.findByText("A- · 已生成逐段批改")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "一键重新批改失败作文（1）" }));
+    expect(await screen.findByText("重新批改结束：已提交 1 篇。")).toBeInTheDocument();
+    expect(previewBodies[0]).toEqual({ reviewIds: ["preset-failed"], requireSavedFramework: false });
+    expect(commitBodies[0]).toEqual({ items: [{ reviewId: "preset-failed", expectedRevision: 2 }] });
   });
 });

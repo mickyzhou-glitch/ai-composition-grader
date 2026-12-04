@@ -94,7 +94,10 @@ function domainError(
 }
 
 function reanalysisMode(report: unknown, checkpoint: OcrCheckpoint | null): AnalysisMode {
-  const requested = checkpoint?.version === 2 && isParagraphEvaluationReport(report)
+  const hasReadableV2Checkpoint = checkpoint?.version === 2
+    && checkpoint.pages.length > 0
+    && checkpoint.pages.every((page) => page.readable);
+  const requested = hasReadableV2Checkpoint && (report === null || isParagraphEvaluationReport(report))
     ? "content_only"
     : "full";
   return analysisModeForCheckpoint(requested, checkpoint);
@@ -138,8 +141,13 @@ export class ReanalysisRepository {
     this.createId = options.createId ?? randomUUID;
   }
 
-  preview(ownerId: string, reviewIds: string[]): BatchReanalysisPreview {
+  preview(
+    ownerId: string,
+    reviewIds: string[],
+    options: { requireSavedFramework?: boolean } = {},
+  ): BatchReanalysisPreview {
     if (reviewIds.length === 0) return { matched: [], skipped: [] };
+    const requireSavedFramework = options.requireSavedFramework ?? true;
 
     const reviewRows = this.database.select({
       id: reviews.id,
@@ -216,7 +224,7 @@ export class ReanalysisRepository {
         continue;
       }
       const assignment = latestAssignmentByTitle.get(title);
-      if (!assignment) {
+      if (!assignment && requireSavedFramework) {
         skippedItems.push(skipped(reviewId, "FRAMEWORK_NOT_FOUND", publicReview));
         continue;
       }
@@ -225,8 +233,10 @@ export class ReanalysisRepository {
         studentName: row.studentName,
         title,
         expectedRevision: row.revision,
-        assignmentId: assignment.id,
-        assignmentUpdatedAt: assignment.updatedAt.toISOString(),
+        ...(assignment ? {
+          assignmentId: assignment.id,
+          assignmentUpdatedAt: assignment.updatedAt.toISOString(),
+        } : {}),
       });
     }
     return { matched, skipped: skippedItems };

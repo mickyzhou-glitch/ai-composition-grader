@@ -21,22 +21,23 @@ export interface BatchReanalysisDialogProps {
 }
 
 function groupMatchedItems(items: BatchReanalysisMatchedItem[]) {
-  const groups = new Map<string, { assignmentId: string; title: string; updatedAt: string; items: BatchReanalysisMatchedItem[] }>();
+  const groups = new Map<string, { key: string; title: string; updatedAt: string | null; items: BatchReanalysisMatchedItem[] }>();
   items.forEach((item) => {
-    const key = item.assignmentId;
+    const key = item.assignmentId ?? `title:${item.title}`;
     const group = groups.get(key);
     if (group) group.items.push(item);
     else groups.set(key, {
-      assignmentId: item.assignmentId,
+      key,
       title: item.title,
-      updatedAt: item.assignmentUpdatedAt,
+      updatedAt: item.assignmentUpdatedAt ?? null,
       items: [item],
     });
   });
   return [...groups.values()];
 }
 
-function formatUpdatedAt(value: string) {
+function formatUpdatedAt(value: string | null) {
+  if (!value) return "沿用作文自身题目设置";
   const date = new Date(value);
   return Number.isNaN(date.valueOf())
     ? "更新时间未知"
@@ -80,11 +81,13 @@ export function BatchReanalysisDialog({
     }
   }
 
-  const items = preview?.matched.map(({ reviewId, expectedRevision, assignmentId, assignmentUpdatedAt }) => ({
+  const items: BatchReanalysisCommitItem[] = preview?.matched.map(({ reviewId, expectedRevision, assignmentId, assignmentUpdatedAt }) => ({
     reviewId,
     expectedRevision,
-    assignmentId,
-    expectedAssignmentUpdatedAt: assignmentUpdatedAt,
+    ...(assignmentId && assignmentUpdatedAt ? {
+      assignmentId,
+      expectedAssignmentUpdatedAt: assignmentUpdatedAt,
+    } : {}),
   })) ?? [];
 
   return (
@@ -112,7 +115,7 @@ export function BatchReanalysisDialog({
             共选择 {matchedCount + skippedCount} 篇，可重新分析 <strong>{matchedCount}</strong> 篇，跳过 <strong>{skippedCount}</strong> 篇。
           </p>
           {groups.length > 0 ? <div className="batch-reanalysis-groups">
-            {groups.map((group) => <section className="batch-reanalysis-group" key={group.assignmentId}>
+            {groups.map((group) => <section className="batch-reanalysis-group" key={group.key}>
               <div className="batch-reanalysis-group-heading">
                 <div><h3>{group.title}</h3><span>{formatUpdatedAt(group.updatedAt)}</span></div>
                 <strong>{group.items.length} 篇</strong>

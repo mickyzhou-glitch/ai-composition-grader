@@ -2,12 +2,15 @@
 import { describe, expect, it } from "vitest";
 
 import { d1Shim, migratedDatabase } from "../../test/d1-sqlite-shim";
+import { D1AdminAccounts } from "./d1-admin-accounts";
 import {
   CONSUMED_CHALLENGE_RETENTION_MS,
   EMPTY_DRAFT_TTL_MS,
   EXPIRED_SESSION_RETENTION_MS,
   LOGIN_ATTEMPTS_RETENTION_MS,
   runCloudMaintenance,
+  SECURITY_EVENTS_RETENTION_MS,
+  SUPERSEDED_ANALYSIS_JOBS_RETENTION_MS,
 } from "./d1-maintenance";
 
 const NOW = 1_790_000_000_000;
@@ -73,13 +76,79 @@ describe("runCloudMaintenance", () => {
       sqlite.prepare("INSERT INTO login_attempts (normalized_username, ip_hash, succeeded, attempted_at) VALUES ('teacher-1', 'iphash', 0, ?)")
         .run(NOW - 60_000);
 
+      // Security events: >90d superseded login & non-login events deleted, dormant user's latest login_succeeded preserved
+      sqlite.prepare("INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at) VALUES ('dormant-1', 'dormant-1', 'hash', 'teacher', 0, NULL, 1, 1)").run();
+      sqlite.prepare("INSERT INTO security_events (user_id, event_type, metadata, created_at) VALUES ('teacher-1', 'login_succeeded', '{}', ?)")
+        .run(NOW - SECURITY_EVENTS_RETENTION_MS - 5_000);
+      sqlite.prepare("INSERT INTO security_events (user_id, event_type, metadata, created_at) VALUES ('teacher-1', 'password_changed', '{}', ?)")
+        .run(NOW - SECURITY_EVENTS_RETENTION_MS - 1_000);
+      sqlite.prepare("INSERT INTO security_events (user_id, event_type, metadata, created_at) VALUES ('teacher-1', 'login_succeeded', '{}', ?)")
+        .run(NOW - 86_400_000);
+      const dormantLoginAt = NOW - SECURITY_EVENTS_RETENTION_MS - 20_000;
+      sqlite.prepare("INSERT INTO security_events (user_id, event_type, metadata, created_at) VALUES ('dormant-1', 'login_succeeded', '{}', ?)")
+        .run(dormantLoginAt);
+
+      // Analysis jobs on ready-old: old superseded terminal job deleted, latest old job kept (preserves teacher_guidance), recent superseded job kept
+      const insertJob = sqlite.prepare(`
+        INSERT INTO analysis_jobs (id, review_id, owner_id, mode, status, attempt, available_at, progress_stage, teacher_guidance, created_at, finished_at)
+        VALUES (?, 'ready-old', 'teacher-1', 'full', ?, 0, ?, 'saving_result', ?, ?, ?)
+      `);
+      const oldTs = NOW - SUPERSEDED_ANALYSIS_JOBS_RETENTION_MS - 10_000;
+      insertJob.run("job-superseded-old", "failed", oldTs, "早期指导", oldTs, oldTs);
+      insertJob.run("job-latest-old", "succeeded", oldTs + 5_000, "最新有效指导", oldTs + 5_000, oldTs + 5_000);
+
+      insertReview.run("recent-review", "ready_for_review", CONFIG, null, null, NOW - 10_000, NOW - 10_000);
+      sqlite.prepare(`
+        INSERT INTO analysis_jobs (id, review_id, owner_id, mode, status, attempt, available_at, progress_stage, created_at, finished_at)
+        VALUES ('job-superseded-recent', 'recent-review', 'teacher-1', 'full', 'failed', 0, ?, 'saving_result', ?, ?),
+               ('job-latest-recent', 'recent-review', 'teacher-1', 'full', 'succeeded', 0, ?, 'saving_result', ?, ?)
+      `).run(NOW - 5_000, NOW - 5_000, NOW - 5_000, NOW - 1_000, NOW - 1_000, NOW - 1_000);
+
       const result = await runCloudMaintenance(db, NOW);
       expect(result).toEqual({
         emptyDraftsDeleted: 1,
         loginChallengesDeleted: 2,
         sessionsDeleted: 2,
         loginAttemptsDeleted: 1,
+        securityEventsDeleted: 2,
+        supersededJobsDeleted: 1,
       });
+
+      // Verify Admin overview still reflects historical cumulative AI jobs (2 succeeded + 2 failed) and dormant user's lastLoginAt
+      const overview = await new D1AdminAccounts(db).overview("teacher-1", new Date(NOW));
+      const teacherView = overview.accounts.find((item) => item.id === "teacher-1")!;
+      expect(teacherView.usage.jobsSucceeded).toBe(2);
+      expect(teacherView.usage.jobsFailed).toBe(2);
+      const dormantView = overview.accounts.find((item) => item.id === "dormant-1")!;
+      expect(dormantView.login.lastLoginAt).toBe(new Date(dormantLoginAt).toISOString());
+
+      // Verify EXPLAIN QUERY PLAN uses indexes without SCAN reviews or USE TEMP B-TREE
+      const planRows = sqlite.prepare(`
+        EXPLAIN QUERY PLAN
+        DELETE FROM analysis_jobs
+        WHERE id IN (
+          SELECT j.id
+          FROM analysis_jobs AS j
+          WHERE j.status NOT IN ('queued', 'running')
+            AND j.created_at <= ?
+            AND COALESCE(j.finished_at, j.created_at) <= ?
+            AND NOT EXISTS (
+              SELECT 1 FROM reviews
+              WHERE reviews.status = 'analyzing' AND reviews.analysis_run_id = j.id
+            )
+            AND j.id <> COALESCE((
+              SELECT latest.id FROM analysis_jobs AS latest
+              WHERE latest.owner_id = j.owner_id AND latest.review_id = j.review_id
+              ORDER BY latest.created_at DESC, latest.id DESC
+              LIMIT 1
+            ), '')
+          ORDER BY j.created_at ASC, j.id ASC
+          LIMIT 500
+        )
+      `).all(NOW, NOW) as Array<{ detail: string }>;
+      const planText = planRows.map((row) => row.detail).join("\n");
+      expect(planText).not.toContain("SCAN reviews");
+      expect(planText).not.toContain("USE TEMP B-TREE");
 
       const remainingReviews = sqlite.prepare("SELECT id FROM reviews ORDER BY id").all() as Array<{ id: string }>;
       expect(remainingReviews.map((row) => row.id)).toEqual([
@@ -87,6 +156,14 @@ describe("runCloudMaintenance", () => {
         "draft-old-with-image",
         "draft-old-with-report",
         "ready-old",
+        "recent-review",
+      ]);
+
+      const remainingJobs = sqlite.prepare("SELECT id FROM analysis_jobs ORDER BY id").all() as Array<{ id: string }>;
+      expect(remainingJobs.map((row) => row.id)).toEqual([
+        "job-latest-old",
+        "job-latest-recent",
+        "job-superseded-recent",
       ]);
 
       const remainingChallenges = sqlite.prepare("SELECT id FROM login_challenges ORDER BY id").all() as Array<{ id: string }>;

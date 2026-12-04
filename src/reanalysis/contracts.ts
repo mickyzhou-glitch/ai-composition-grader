@@ -26,6 +26,8 @@ export const rejectReviewInputSchema = z.object({
 
 export const batchReanalysisPreviewInputSchema = z.object({
   reviewIds: z.array(safeIdSchema).min(1).max(BATCH_REANALYSIS_LIMIT),
+  /** When false (e.g. failed-review regrade), reviews without a saved framework still match using their own stored config. */
+  requireSavedFramework: z.boolean().optional(),
 }).strict().superRefine(({ reviewIds }, context) => {
   if (new Set(reviewIds).size !== reviewIds.length) {
     context.addIssue({
@@ -39,8 +41,8 @@ export const batchReanalysisPreviewInputSchema = z.object({
 const batchReanalysisCommitItemSchema = z.object({
   reviewId: safeIdSchema,
   expectedRevision: z.number().int().nonnegative(),
-  assignmentId: safeIdSchema,
-  expectedAssignmentUpdatedAt: z.string().datetime(),
+  assignmentId: safeIdSchema.optional(),
+  expectedAssignmentUpdatedAt: z.string().datetime().optional(),
 }).strict();
 
 export const batchReanalysisCommitInputSchema = z.object({
@@ -129,8 +131,8 @@ export interface BatchReanalysisMatchedItem {
   studentName: string;
   title: string;
   expectedRevision: number;
-  assignmentId: string;
-  assignmentUpdatedAt: string;
+  assignmentId?: string;
+  assignmentUpdatedAt?: string;
 }
 
 export interface BatchReanalysisSkippedItem {

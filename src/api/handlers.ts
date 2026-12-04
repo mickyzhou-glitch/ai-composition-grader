@@ -489,11 +489,15 @@ export function createBatchReanalysisPreviewRouteHandlers(dependencies: {
   return {
     async POST(request: Request) {
       try {
-        const { reviewIds } = batchReanalysisPreviewInputSchema.parse(
+        const { reviewIds, requireSavedFramework } = batchReanalysisPreviewInputSchema.parse(
           await readReanalysisJson(request),
         );
         return okNoStore(
-          await dependencies.reanalysisService.preview(dependencies.ownerId, reviewIds),
+          await dependencies.reanalysisService.preview(
+            dependencies.ownerId,
+            reviewIds,
+            ...(requireSavedFramework !== undefined ? [{ requireSavedFramework }] : []),
+          ),
         );
       } catch (error) {
         return failureNoStore(error);

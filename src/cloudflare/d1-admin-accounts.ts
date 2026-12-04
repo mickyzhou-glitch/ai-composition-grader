@@ -185,6 +185,7 @@ export class D1AdminAccounts {
       recentAttemptRows,
       reviewRows,
       jobRows,
+      archivedJobRows,
       assignmentRows,
       opinionRows,
       lastLoginEventRows,
@@ -294,6 +295,15 @@ export class D1AdminAccounts {
         last_job_at: number | null;
       }>(),
       this.database.prepare(`
+        SELECT owner_id, jobs_succeeded, jobs_failed, last_job_at
+        FROM analysis_job_stats_archive
+      `).all<{
+        owner_id: string;
+        jobs_succeeded: number;
+        jobs_failed: number;
+        last_job_at: number | null;
+      }>().catch(() => ({ results: [] as Array<{ owner_id: string; jobs_succeeded: number; jobs_failed: number; last_job_at: number | null }> })),
+      this.database.prepare(`
         SELECT owner_id, COUNT(*) AS count
         FROM saved_assignments
         GROUP BY owner_id
@@ -334,6 +344,7 @@ export class D1AdminAccounts {
     const attemptsByUsername = new Map((attemptSummaryRows.results ?? []).map((row) => [row.normalized_username, row]));
     const reviewsByOwner = new Map((reviewRows.results ?? []).map((row) => [row.owner_id, row]));
     const jobsByOwner = new Map((jobRows.results ?? []).map((row) => [row.owner_id, row]));
+    const archivedJobsByOwner = new Map((archivedJobRows.results ?? []).map((row) => [row.owner_id, row]));
     const assignmentsByOwner = new Map((assignmentRows.results ?? []).map((row) => [row.owner_id, row.count]));
     const opinionsByOwner = new Map((opinionRows.results ?? []).map((row) => [row.owner_id, row]));
     const loginEventsByUser = new Map((lastLoginEventRows.results ?? []).map((row) => [row.user_id, row]));
@@ -374,6 +385,7 @@ export class D1AdminAccounts {
       const rateLimited = failureStreak >= LOGIN_USERNAME_FAILURE_LIMIT;
       const review = reviewsByOwner.get(user.id);
       const job = jobsByOwner.get(user.id);
+      const archivedJob = archivedJobsByOwner.get(user.id);
       const opinion = opinionsByOwner.get(user.id);
       const loginEvent = loginEventsByUser.get(user.id);
 
@@ -391,6 +403,7 @@ export class D1AdminAccounts {
         lastLoginMs,
         lastReviewMs,
         job?.last_job_at,
+        archivedJob?.last_job_at,
       );
 
       let activityLevel: AccountActivityLevel = "never";
@@ -439,8 +452,8 @@ export class D1AdminAccounts {
           exportedCount: Number(review?.exported_count ?? 0),
           failedCount: Number(review?.failed_count ?? 0),
           rejectedCount: Number(review?.rejected_count ?? 0),
-          jobsSucceeded: Number(job?.jobs_succeeded ?? 0),
-          jobsFailed: Number(job?.jobs_failed ?? 0),
+          jobsSucceeded: Number(job?.jobs_succeeded ?? 0) + Number(archivedJob?.jobs_succeeded ?? 0),
+          jobsFailed: Number(job?.jobs_failed ?? 0) + Number(archivedJob?.jobs_failed ?? 0),
           jobsSucceeded7d: Number(job?.jobs_succeeded_7d ?? 0),
           jobsFailed7d: Number(job?.jobs_failed_7d ?? 0),
           jobsActive: Number(job?.jobs_active ?? 0),

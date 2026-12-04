@@ -405,7 +405,7 @@ export default function Home() {
         void refreshLatest().finally(() => { inFlight = false; });
         return;
       }
-      const endpoint = `/api/reviews?ids=${ids.map((id) => encodeURIComponent(id)).join(",")}`;
+      const endpoint = `/api/reviews?ids=${ids.map((id) => encodeURIComponent(id)).join(",")}&summary=1`;
       void apiFetch<Array<ReviewView | ReviewSummaryView>>(endpoint)
         .then(async (loaded) => {
           if (!mountedRef.current) return;
@@ -453,6 +453,13 @@ export default function Home() {
     [knownItemsById, selectedReviewIds],
   );
   const reanalysisBusy = reanalysisLoading || reanalysisSubmitting || failedRegrade?.running === true;
+  const batchReviewHref = useMemo(() => {
+    const query = new URLSearchParams();
+    if (classFilter !== null) query.set("class", classFilter);
+    if (titleFilter !== null) query.set("title", titleFilter);
+    const qs = query.toString();
+    return qs ? `/reviews/batch?${qs}` : "/reviews/batch";
+  }, [classFilter, titleFilter]);
 
   function changeClassFilter(nextClass: string | null) {
     latestQueryParamsRef.current = { ...latestQueryParamsRef.current, page: 1, classFilter: nextClass };
@@ -798,7 +805,7 @@ export default function Home() {
         const preview = await apiFetch<BatchReanalysisPreview>("/api/reviews/batch-reanalysis/preview", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ reviewIds: chunk }),
+          body: JSON.stringify({ reviewIds: chunk, requireSavedFramework: false }),
         });
         skipped.push(...preview.skipped);
         if (preview.matched.length > 0) {
@@ -809,8 +816,10 @@ export default function Home() {
               items: preview.matched.map((item) => ({
                 reviewId: item.reviewId,
                 expectedRevision: item.expectedRevision,
-                assignmentId: item.assignmentId,
-                expectedAssignmentUpdatedAt: item.assignmentUpdatedAt,
+                ...(item.assignmentId && item.assignmentUpdatedAt ? {
+                  assignmentId: item.assignmentId,
+                  expectedAssignmentUpdatedAt: item.assignmentUpdatedAt,
+                } : {}),
               })),
             }),
           });
@@ -953,7 +962,7 @@ export default function Home() {
                 >
                   {(summaryPage.rosters?.length ?? 0) > 0 ? `班级名单（${summaryPage.rosters!.length}班）` : "班级名单"}
                 </button>
-                <Link className="button button--primary" href="/reviews/batch">开始批量审核</Link>
+                <Link className="button button--primary" href={batchReviewHref}>开始批量审核</Link>
               </div>
             </div>
             {totalCount > 0 || selectedReviewIds.size > 0 ? (
@@ -1026,7 +1035,7 @@ export default function Home() {
                   </div>
                   <div className="history-title-row">
                     <h3><Link href={`/reviews?id=${encodeURIComponent(review.id)}`}>{review.config.title}</Link></h3>
-                    <p className="history-grade-tag">{review.hasReport && review.grade ? `${review.grade}${review.grade === "C" ? " · 需要重写" : " · 已完成四维诊断"}` : "尚未生成等级评定"}</p>
+                    <p className="history-grade-tag">{review.hasReport && review.grade ? `${review.grade}${review.grade === "C" ? " · 需要重写" : review.isLegacyReport ? " · 已完成四维诊断" : " · 已生成逐段批改"}` : "尚未生成等级评定"}</p>
                   </div>
                   {review.status === "failed" && review.analysisFailure ? <div className="history-failure-box">
                     <p>{review.analysisFailure.summary}</p>

@@ -111,12 +111,28 @@ async function withMemoryErrorMessage<T>(operation: () => Promise<T>): Promise<T
   }
 }
 
+export interface DownloadReviewExportOptions {
+  expectedRevisions?: ReadonlyMap<string, number>;
+}
+
+function assertExpectedRevision(
+  review: ReviewView,
+  options?: DownloadReviewExportOptions,
+): void {
+  const expectedRevision = options?.expectedRevisions?.get(review.id);
+  if (expectedRevision !== undefined && review.revision !== expectedRevision) {
+    throw new Error("待导出作文内容或班级已发生变更，请刷新清单后重新导出");
+  }
+}
+
 export async function downloadReview(
   reviewId: string,
   format: ExportFormat,
+  options?: DownloadReviewExportOptions,
 ): Promise<string> {
   return withMemoryErrorMessage(async () => {
     const review = await fetchReview(reviewId);
+    assertExpectedRevision(review, options);
     await assertReviewsExportable([review]);
     const filename = reviewFilename(review, format);
     const blob = await createExportFile(review, format);
@@ -130,15 +146,20 @@ export async function downloadReview(
 export async function downloadReviewArchive(
   reviewIds: string[],
   format: ExportFormat,
+  options?: DownloadReviewExportOptions,
 ): Promise<string> {
   if (reviewIds.length === 0) throw new Error("请先选择批改记录");
-  if (reviewIds.length === 1) return downloadReview(reviewIds[0], format);
+  if (reviewIds.length === 1) return downloadReview(reviewIds[0], format, options);
 
   return withMemoryErrorMessage(async () => {
     const reviews = await mapWithConcurrency(
       reviewIds,
       EXPORT_CONCURRENCY,
-      (reviewId) => fetchReview(reviewId),
+      async (reviewId) => {
+        const loaded = await fetchReview(reviewId);
+        assertExpectedRevision(loaded, options);
+        return loaded;
+      },
     );
     await assertReviewsExportable(reviews);
 

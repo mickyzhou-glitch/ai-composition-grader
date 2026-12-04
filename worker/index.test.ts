@@ -514,7 +514,7 @@ describe("Cloudflare Worker", () => {
     expect(body.thinking).toEqual({ type: "disabled" });
   });
 
-  it("Gemini 连接测试使用低思考档位与充足 max_completion_tokens，遇 400 回退不带 reasoning_effort，并在失败时返回脱敏上游原因", async () => {
+  it("Gemini 连接测试（含 /v1beta/openai 与 /v1beta）直接走原生 streamGenerateContent 低思考档位，遇 400 回退不带 thinkingConfig，并在失败时返回脱敏上游原因", async () => {
     const database = {
       prepare: vi.fn((sql: string) => ({
         bind: vi.fn(() => ({
@@ -531,22 +531,24 @@ describe("Cloudflare Worker", () => {
         })),
       })),
     };
+    const sseOk = [
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }] })}`,
+      "",
+      "",
+    ].join("\n");
+    const sseMaxTokensEmpty = [
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "思考中", thought: true }] }, finishReason: "MAX_TOKENS" }] })}`,
+      "",
+      "",
+    ].join("\n");
     const upstream = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        choices: [{ message: { content: "OK" } }],
-      }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(sseOk, { headers: { "content-type": "text/event-stream" } }))
       .mockResolvedValueOnce(new Response(JSON.stringify([{
-        error: { code: 400, message: "reasoning_effort unsupported", status: "INVALID_ARGUMENT" },
+        error: { code: 400, message: "Unknown name \"thinkingConfig\" at 'generation_config'", status: "INVALID_ARGUMENT" },
       }]), { status: 400, headers: { "content-type": "application/json" } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        choices: [{ message: { content: "OK" } }],
-      }), { headers: { "content-type": "application/json" } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        choices: [{ message: { content: null }, finish_reason: "length" }],
-      }), { headers: { "content-type": "application/json" } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
-      }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(sseOk, { headers: { "content-type": "text/event-stream" } }))
+      .mockResolvedValueOnce(new Response(sseMaxTokensEmpty, { headers: { "content-type": "text/event-stream" } }))
+      .mockResolvedValueOnce(new Response(sseOk, { headers: { "content-type": "text/event-stream" } }))
       .mockResolvedValueOnce(new Response(JSON.stringify([{
         error: { code: 400, message: "API key not valid", status: "INVALID_ARGUMENT" },
       }]), { status: 400, headers: { "content-type": "application/json" } }))
@@ -577,10 +579,12 @@ describe("Cloudflare Worker", () => {
       }),
     }), env);
     expect(first.status).toBe(200);
+    expect(String(upstream.mock.calls[0]?.[0])).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+    );
     const firstBody = JSON.parse((upstream.mock.calls[0]?.[1] as RequestInit).body as string);
-    expect(firstBody.reasoning_effort).toBe("low");
-    expect(firstBody.max_completion_tokens).toBeGreaterThanOrEqual(512);
-    expect(firstBody).not.toHaveProperty("max_tokens");
+    expect(firstBody.generationConfig.thinkingConfig).toEqual({ includeThoughts: true, thinkingLevel: "low" });
+    expect(firstBody.generationConfig.maxOutputTokens).toBeGreaterThanOrEqual(512);
 
     const fallback = await worker.fetch(new Request("https://grader.workers.dev/api/settings/vision/test", {
       method: "POST",
@@ -595,8 +599,8 @@ describe("Cloudflare Worker", () => {
     }), env);
     expect(fallback.status).toBe(200);
     const retryBody = JSON.parse((upstream.mock.calls[2]?.[1] as RequestInit).body as string);
-    expect(retryBody).not.toHaveProperty("reasoning_effort");
-    expect(retryBody.max_tokens).toBeGreaterThanOrEqual(512);
+    expect(retryBody.generationConfig).not.toHaveProperty("thinkingConfig");
+    expect(retryBody.generationConfig.maxOutputTokens).toBeGreaterThanOrEqual(512);
 
     const expandedBudget = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content/test", {
       method: "POST",
@@ -611,7 +615,7 @@ describe("Cloudflare Worker", () => {
     }), env);
     expect(expandedBudget.status).toBe(200);
     const raisedBody = JSON.parse((upstream.mock.calls[4]?.[1] as RequestInit).body as string);
-    expect(raisedBody.max_completion_tokens).toBe(4096);
+    expect(raisedBody.generationConfig.maxOutputTokens).toBe(4096);
 
     const invalidKey400 = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content/test", {
       method: "POST",
@@ -1750,6 +1754,8 @@ describe("Cloudflare Worker", () => {
       loginChallengesDeleted: 0,
       sessionsDeleted: 0,
       loginAttemptsDeleted: 0,
+      securityEventsDeleted: 0,
+      supersededJobsDeleted: 0,
     });
     const database = authenticatedDatabase();
 
@@ -1863,5 +1869,266 @@ describe("Cloudflare Worker", () => {
     listSpy.mockRestore();
     markSpy.mockRestore();
     getSpy.mockRestore();
+  });
+
+  it("Gemini 原生 baseUrl（/v1beta）连接测试直接走 streamGenerateContent，且删除作文同步清理 R2 旧版 PDF", async () => {
+    const database = {
+      prepare: vi.fn((sql: string) => ({
+        bind: vi.fn(() => ({
+          first: vi.fn().mockResolvedValue(sql.includes("FROM sessions INNER JOIN users") ? {
+            id: "admin-1",
+            username: "admin",
+            role: "admin",
+            must_change_password: 0,
+            expires_at: Date.now() + 60_000,
+          } : sql.includes("FROM settings") ? { encrypted_api_key: null } : null),
+          all: vi.fn().mockResolvedValue({ results: [] }),
+          run: vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+        })),
+      })),
+    };
+    const sseBody = [
+      'data: {"candidates":[{"content":{"parts":[{"text":"思考中","thought":true}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}',
+      "",
+      'data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}',
+      "",
+    ].join("\n");
+    const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    const env = Object.assign(workerEnv(() => new Response("asset"), database), {
+      CONTENT_AI_API_KEY: "gemini-native-secret",
+    });
+
+    const probe = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content/test", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-zuowen_session=session-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        model: "gemini-4-carbon",
+      }),
+    }), env as never);
+    expect(probe.status).toBe(200);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(String(upstream.mock.calls[0]?.[0])).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+    );
+    upstream.mockRestore();
+
+    const { D1ReviewWriter } = await import("../src/cloudflare/d1-review-writer");
+    const deleteSpy = vi.spyOn(D1ReviewWriter.prototype, "deleteReview").mockResolvedValue([
+      "images/page-1.jpg",
+      "pdf/legacy-report.pdf",
+      "../ignored.txt",
+    ]);
+    const r2Delete = vi.fn().mockResolvedValue(undefined);
+    const delRes = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1", {
+      method: "DELETE",
+      headers: { cookie: "__Host-zuowen_session=session-token" },
+    }), Object.assign(workerEnv(() => new Response("asset"), database), {
+      FILES: { delete: r2Delete },
+    }) as never);
+    expect(delRes.status).toBe(200);
+    expect(r2Delete).toHaveBeenCalledWith([
+      "users/admin-1/reviews/review-1/images/page-1.jpg",
+      "users/admin-1/reviews/review-1/pdf/legacy-report.pdf",
+    ]);
+    deleteSpy.mockRestore();
+  });
+
+  it("队列消费遇到上游瞬时 429 时自动退避重入队（已过识图阶段自动切为 content_only），耗尽重试后才落库 failed", async () => {
+    const { CompositionReviewAdapter } = await import("../src/ai/composition-review-adapter");
+    const { VisionOcrAdapter } = await import("../src/ai/vision-ocr-adapter");
+    const { AiAdapterError } = await import("../src/ai/openai-review-adapter");
+    const { d1Shim, migratedDatabase } = await import("../test/d1-sqlite-shim");
+
+    const sqlite = migratedDatabase();
+    try {
+      const db = d1Shim(sqlite);
+      const now = Date.now();
+      sqlite.prepare("INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at) VALUES ('teacher-1', 'teacher-1', 'hash', 'teacher', 0, NULL, ?, ?)")
+        .run(now, now);
+      sqlite.prepare(`
+        INSERT INTO reviews (id, owner_id, status, student_name, class_name, config, report, revision, image_revision, analysis_run_id, created_at, updated_at)
+        VALUES ('review-1', 'teacher-1', 'analyzing', '张小明', '六（1）班', ?, NULL, 1, 1, 'job-transient', ?, ?)
+      `).run(JSON.stringify(reviewConfig), now, now);
+      sqlite.prepare(`
+        INSERT INTO review_images (review_id, page_index, path, position, original_name, mime_type, original_path, annotation_path, ai_path, width, height, rotation, created_at)
+        VALUES ('review-1', 0, 'images/a.jpg', 0, 'a.jpg', 'image/jpeg', 'images/a.jpg', 'images/a.jpg', 'images/a.jpg', 800, 1000, 0, ?)
+      `).run(now);
+      sqlite.prepare(`
+        INSERT INTO analysis_jobs (id, review_id, owner_id, mode, status, attempt, available_at, progress_stage, created_at)
+        VALUES ('job-transient', 'review-1', 'teacher-1', 'full', 'queued', 0, ?, 'queued', ?)
+      `).run(now, now);
+
+      const recognizeSpy = vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockResolvedValue({
+        pages: [{ pageIndex: 0, text: "原文", readable: true, warnings: [], blocks: [{ text: "原文", x: 0.1, y: 0.1, width: 0.5, height: 0.1 }] }],
+        paragraphs: [{ paragraphIndex: 0, text: "原文", segments: [{ pageIndex: 0, text: "原文", x: 0.1, y: 0.1, width: 0.5, height: 0.1 }] }],
+      });
+      const analyzeSpy = vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockRejectedValue(
+        new AiAdapterError("AI_REQUEST_FAILED", "AI 服务请求失败：rate limited", 502, 429, "rate_limit_exceeded"),
+      );
+      const r2Files = {
+        get: vi.fn(async () => ({
+          arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff]).buffer,
+        })),
+      };
+
+      // 第 1 次（attempt=0）：识图成功落盘，正文遇 429 -> 自动升为 content_only、attempt=1、延迟 30s 重试，不置 failed
+      const ack0 = vi.fn();
+      const retry0 = vi.fn();
+      await worker.queue(
+        { messages: [{ body: { jobId: "job-transient" }, ack: ack0, retry: retry0 }] } as never,
+        { DB: db, FILES: r2Files, VISION_AI_API_KEY: "v-secret", CONTENT_AI_API_KEY: "c-secret" } as never,
+      );
+      expect(recognizeSpy).toHaveBeenCalledTimes(1);
+      expect(retry0).toHaveBeenCalledWith({ delaySeconds: 30 });
+      expect(ack0).not.toHaveBeenCalled();
+      expect(sqlite.prepare("SELECT status, attempt, mode, lease_expires_at FROM analysis_jobs WHERE id = 'job-transient'").get()).toEqual({
+        status: "queued",
+        attempt: 1,
+        mode: "content_only",
+        lease_expires_at: null,
+      });
+      expect(sqlite.prepare("SELECT status FROM reviews WHERE id = 'review-1'").get()).toEqual({ status: "analyzing" });
+
+      // 退避窗口尚未到期时若队列提前重复投递，不会抢跑调用 AI，而是继续延迟等待 available_at
+      const ackEarly = vi.fn();
+      const retryEarly = vi.fn();
+      await worker.queue(
+        { messages: [{ body: { jobId: "job-transient" }, ack: ackEarly, retry: retryEarly }] } as never,
+        { DB: db, FILES: r2Files, VISION_AI_API_KEY: "v-secret", CONTENT_AI_API_KEY: "c-secret" } as never,
+      );
+      expect(ackEarly).not.toHaveBeenCalled();
+      expect(retryEarly).toHaveBeenCalledOnce();
+      expect(analyzeSpy).toHaveBeenCalledTimes(1);
+
+      // 耗尽重试上限（attempt=2）且退避到期后仍 429 -> 跳过识图直接跑正文，失败后原子落库 failed 并 ack
+      sqlite.prepare("UPDATE analysis_jobs SET attempt = 2, available_at = ? WHERE id = 'job-transient'").run(Date.now() - 1);
+      const ackExhausted = vi.fn();
+      const retryExhausted = vi.fn();
+      await worker.queue(
+        { messages: [{ body: { jobId: "job-transient" }, ack: ackExhausted, retry: retryExhausted }] } as never,
+        { DB: db, FILES: r2Files, VISION_AI_API_KEY: "v-secret", CONTENT_AI_API_KEY: "c-secret" } as never,
+      );
+      expect(recognizeSpy).toHaveBeenCalledTimes(1); // 未重复调用视觉模型！
+      expect(retryExhausted).not.toHaveBeenCalled();
+      expect(ackExhausted).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT status, error_code FROM analysis_jobs WHERE id = 'job-transient'").get()).toEqual({
+        status: "failed",
+        error_code: "AI_UPSTREAM_HTTP_429_rate_limit_exceeded",
+      });
+      expect(sqlite.prepare("SELECT status, analysis_run_id FROM reviews WHERE id = 'review-1'").get()).toEqual({
+        status: "failed",
+        analysis_run_id: null,
+      });
+
+      recognizeSpy.mockRestore();
+      analyzeSpy.mockRestore();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("generating_review 阶段耗时超过 8 分钟时周期心跳持续续租，9 分钟定时恢复不会误杀正在执行的任务", async () => {
+    const { CompositionReviewAdapter } = await import("../src/ai/composition-review-adapter");
+    const { D1AnalysisJobs } = await import("../src/cloudflare/d1-analysis-jobs");
+    const { D1OcrCheckpointRepository } = await import("../src/cloudflare/d1-ocr-checkpoint");
+    const { d1Shim, migratedDatabase } = await import("../test/d1-sqlite-shim");
+
+    vi.useFakeTimers();
+    const sqlite = migratedDatabase();
+    try {
+      const baseNow = 1_790_000_000_000;
+      vi.setSystemTime(baseNow);
+      const db = d1Shim(sqlite);
+      sqlite.prepare("INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at) VALUES ('teacher-hb', 'teacher-hb', 'hash', 'teacher', 0, NULL, ?, ?)")
+        .run(baseNow, baseNow);
+      const configJson = JSON.stringify({
+        title: "春游",
+        grade: "六年级",
+        writingRequirements: "叙事",
+        targetCharacters: 500,
+        structureRequirements: "完整",
+        scoringFocus: "细节",
+        templateType: "custom",
+      });
+      sqlite.prepare(`
+        INSERT INTO reviews (id, owner_id, status, analysis_run_id, student_name, class_name, config, revision, image_revision, created_at, updated_at)
+        VALUES ('review-hb', 'teacher-hb', 'analyzing', 'job-hb', '张三', '', ?, 1, 1, ?, ?)
+      `).run(configJson, baseNow, baseNow);
+      sqlite.prepare(`
+        INSERT INTO analysis_jobs (id, review_id, owner_id, mode, status, attempt, available_at, progress_stage, created_at)
+        VALUES ('job-hb', 'review-hb', 'teacher-hb', 'content_only', 'queued', 0, ?, 'queued', ?)
+      `).run(baseNow, baseNow);
+      await new D1OcrCheckpointRepository(db).saveRecognized("teacher-hb", "review-hb", 1, {
+        pages: [{ pageIndex: 0, text: "春风吹绿了柳梢。", readable: true, warnings: [], blocks: [{ text: "春风吹绿了柳梢。", x: 0.1, y: 0.1, width: 0.6, height: 0.1 }] }],
+        paragraphs: [{ paragraphIndex: 0, text: "春风吹绿了柳梢。", segments: [{ pageIndex: 0, text: "春风吹绿了柳梢。", x: 0.1, y: 0.1, width: 0.6, height: 0.1 }] }],
+      });
+
+      let finishAnalyze!: (value: unknown) => void;
+      const analyzeSpy = vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockImplementation(
+        () => new Promise((resolve) => {
+          finishAnalyze = resolve;
+        }) as never,
+      );
+
+      const ack = vi.fn();
+      const retry = vi.fn();
+      const queuePromise = worker.queue(
+        { messages: [{ body: { jobId: "job-hb" }, ack, retry }] } as never,
+        { DB: db, CONTENT_AI_API_KEY: "c-secret" } as never,
+      );
+
+      // 推进 9 分钟（每 2 分钟触发一次心跳续租），第 9 分钟执行 recoverExpired 绝不能把仍在运行的任务标为超时
+      await vi.advanceTimersByTimeAsync(9 * 60_000);
+      const recoveredAt9m = await new D1AnalysisJobs(db).recoverExpired(Date.now());
+      expect(recoveredAt9m).toBe(0);
+      expect(sqlite.prepare("SELECT status FROM analysis_jobs WHERE id = 'job-hb'").get()).toEqual({ status: "running" });
+
+      const diagnostic = { finding: "细节自然", action: "保持真实观察" };
+      finishAnalyze({
+        report: {
+          version: 2 as const,
+          themeFit: "fits" as const,
+          themeReason: "紧扣春游主题",
+          personalizedComment: "真实自然",
+          painPoints: [],
+          commonIssues: [],
+          revisionSuggestions: [],
+          grade: "A" as const,
+          diagnostics: {
+            authenticityAndRelevance: diagnostic,
+            materialAndDetails: diagnostic,
+            structure: diagnostic,
+            language: diagnostic,
+          },
+          paragraphReviews: [{
+            paragraphId: "paragraph-1",
+            suggestions: [{ problem: "可补充触觉细节", advice: "加入微风拂面的感受", example: "温暖的春风轻轻拂过脸庞。" }],
+            revisedText: "温暖的春风轻轻拂过脸庞，吹绿了河畔的柳梢。",
+          }],
+          parentFeedbacks: [],
+        },
+        annotationAnchors: [],
+      });
+      await queuePromise;
+
+      expect(ack).toHaveBeenCalledOnce();
+      expect(retry).not.toHaveBeenCalled();
+      expect(sqlite.prepare("SELECT status FROM analysis_jobs WHERE id = 'job-hb'").get()).toEqual({ status: "succeeded" });
+      expect(sqlite.prepare("SELECT status, has_report FROM reviews WHERE id = 'review-hb'").get()).toEqual({
+        status: "ready_for_review",
+        has_report: 1,
+      });
+
+      analyzeSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
   });
 });

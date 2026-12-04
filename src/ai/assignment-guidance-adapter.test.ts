@@ -114,4 +114,36 @@ describe("AssignmentGuidanceAdapter", () => {
       targetCharacters: 600,
     })).rejects.toMatchObject({ code: "AI_INVALID_RESPONSE", status: 502 });
   });
+
+  it("支持剥离前后说明文字/尾逗号并在首次非 JSON 输出时自动重试一次，Gemini 自动附带低思考档位", async () => {
+    const create = vi.fn()
+      .mockResolvedValueOnce({ choices: [{ message: { content: "抱歉，马上为你生成：" } }] })
+      .mockResolvedValueOnce({
+        choices: [{
+          message: {
+            content: "好的，结果如下：\n```json\n{\"writingRequirements\":\"写清过程。\",\"structureRequirements\":\"第1段：开头。\",\"scoringFocus\":\"真情实感。\",}\n```",
+          },
+        }],
+      });
+    const factory: OpenAIClientFactory = () => ({ chat: { completions: { create } } });
+    const settings = {
+      getRuntimeConfig: vi.fn(async () => ({
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-4-carbon",
+        apiKey: "gemini-secret",
+      })),
+    };
+    const adapter = new AssignmentGuidanceAdapter(settings, { clientFactory: factory });
+    await expect(adapter.generate({
+      title: "难忘的一天",
+      grade: "六年级",
+      targetCharacters: 600,
+    })).resolves.toEqual({
+      writingRequirements: "写清过程。",
+      structureRequirements: "第1段：开头。",
+      scoringFocus: "真情实感。",
+    });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[0][0]).toMatchObject({ max_tokens: 16384, reasoning_effort: "low" });
+  });
 });

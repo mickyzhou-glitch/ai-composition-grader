@@ -93,6 +93,12 @@ interface FailureRow {
 }
 
 const D1_IN_CLAUSE_CHUNK_SIZE = 80;
+/**
+ * Safety cap on legacy unfiltered `GET /api/reviews` (full-blob fallback without `summary=1` or `ids=`).
+ * Modern callers paginate via `GET /api/reviews?summary=1&page=...`; unfiltered full-blob reads return
+ * at most the newest 200 reviews to prevent Worker OOM on large accounts.
+ */
+export const MAX_UNFILTERED_REVIEW_LIST = 200;
 
 function chunkItems<T>(items: readonly T[], size = D1_IN_CLAUSE_CHUNK_SIZE): T[][] {
   const chunks: T[][] = [];
@@ -240,8 +246,8 @@ export class D1ReviewReader {
     } else {
       const queried = await this.database.prepare(`
         SELECT id, status, student_name, class_name, config, report, revision, image_revision, ocr_checkpoint, report_ocr_revision, pdf_filename, pdf_path, pdf_revision, exported_at, teacher_reviewed_at, rejection_reason, rejection_change_request, expires_at, created_at, updated_at
-        FROM reviews WHERE owner_id = ? AND deleting_at IS NULL ORDER BY updated_at DESC, created_at DESC
-      `).bind(ownerId).all<ReviewRow>();
+        FROM reviews WHERE owner_id = ? AND deleting_at IS NULL ORDER BY updated_at DESC, created_at DESC LIMIT ?
+      `).bind(ownerId, MAX_UNFILTERED_REVIEW_LIST).all<ReviewRow>();
       results = queried.results ?? [];
     }
     if (results.length === 0) return [];

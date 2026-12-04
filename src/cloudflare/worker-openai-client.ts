@@ -83,7 +83,7 @@ export function upstreamErrorDetail(
   return compact.length > limit ? `${compact.slice(0, limit)}…` : compact;
 }
 
-const RETRYABLE_UPSTREAM_STATUSES = new Set([429, 500, 502, 503, 504, 520, 522, 524]);
+const RETRYABLE_UPSTREAM_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
 const DEFAULT_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 3_000;
 const MAX_STREAM_CONTENT_CHARS = 2_000_000;

@@ -296,6 +296,29 @@ describe("VisionOcrAdapter", () => {
     const recognized = await adapter.recognize({ imageUrls: ["data:image/jpeg;base64,page-0"] });
     expect(recognized).toEqual(valid);
     expect(JSON.stringify(create.mock.calls[0][0])).not.toContain("\"detail\"");
+    expect(create.mock.calls[0][0]).toMatchObject({ max_tokens: 32768, reasoning_effort: "low" });
     expect(create.mock.calls[1][0]).toMatchObject({ max_tokens: 32768 });
+  });
+
+  it("falls back cleanly on first call when an older provider rejects reasoning_effort or max_tokens with HTTP 400", async () => {
+    const valid = validSinglePageResponse();
+    const { AiAdapterError } = await import("./openai-review-adapter");
+    const create = vi.fn()
+      .mockRejectedValueOnce(new AiAdapterError("AI_REQUEST_FAILED", "reasoning_effort unsupported", 502, 400))
+      .mockResolvedValueOnce({
+        choices: [{ message: { content: JSON.stringify(valid) }, finish_reason: "stop" }],
+      });
+    const factory: OpenAIClientFactory = () => ({ chat: { completions: { create } } });
+    const settings = {
+      getRuntimeConfig: vi.fn(async () => ({
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-2.0-flash",
+        apiKey: "gemini-secret",
+      })),
+    };
+    const adapter = new VisionOcrAdapter(settings, { clientFactory: factory });
+    await expect(adapter.recognize({ imageUrls: ["data:image/jpeg;base64,page-0"] })).resolves.toEqual(valid);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1][0]).not.toHaveProperty("reasoning_effort");
   });
 });

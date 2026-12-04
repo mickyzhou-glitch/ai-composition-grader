@@ -391,4 +391,21 @@ describe("双格式导出编排", () => {
     expect(exportMocks.triggerDownload).toHaveBeenCalledOnce();
     expect(exportMocks.markExported).toHaveBeenCalledTimes(25);
   });
+
+  it("跨标签转班或改稿导致详情 revision 与筛选快照不一致时，在 export-check 与生成文件前立即中止导出", async () => {
+    const staleFetched = review("review-1", 2, "春游", "学生甲");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) === "/api/reviews/review-1") return apiResponse(staleFetched);
+      throw new Error(`Unexpected request: ${String(input)}`);
+    });
+
+    await expect(
+      downloadReviewArchive(["review-1"], "pdf", { expectedRevisions: new Map([["review-1", 1]]) }),
+    ).rejects.toThrow("待导出作文内容或班级已发生变更，请刷新清单后重新导出");
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(exportMocks.createPdf).not.toHaveBeenCalled();
+    expect(exportMocks.triggerDownload).not.toHaveBeenCalled();
+    expect(exportMocks.markExported).not.toHaveBeenCalled();
+  });
 });

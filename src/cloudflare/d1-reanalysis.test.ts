@@ -599,4 +599,83 @@ describe("D1Reanalysis", () => {
     expect(reviewReads).toBe(2);
     expect(batchCalls).toBe(2);
   });
+
+  it("首次分析识图已产出可读 v2 缓存但正文失败（report=null）时，重批直接排 content_only", async () => {
+    const batches: Array<Array<D1ReanalysisStatement & { sql: string; bindings: unknown[] }>> = [];
+    const database = {
+      prepare: vi.fn((sql: string) => statement(sql, {
+        first: vi.fn(async () => reviewRow({
+          status: "failed",
+          ocr_checkpoint: V2_CHECKPOINT,
+          report: null,
+        })),
+        all: vi.fn(async () => ({ results: [] })),
+      })),
+      batch: vi.fn(async (batchStatements: D1ReanalysisStatement[]) => {
+        batches.push(batchStatements as Array<D1ReanalysisStatement & { sql: string; bindings: unknown[] }>);
+        return batchStatements.map(() => ({ meta: { changes: 1 } }));
+      }),
+    } as unknown as D1Database;
+    vi.spyOn(globalThis.crypto, "randomUUID").mockReturnValue("job-regrade-v2");
+
+    await expect(new D1Reanalysis(database).commitBatch(OWNER, [{
+      reviewId: REVIEW,
+      expectedRevision: 3,
+    }])).resolves.toEqual({
+      submitted: [{ reviewId: REVIEW, jobId: "job-regrade-v2", revision: 4 }],
+      skipped: [],
+    });
+    expect(batches[0]?.find(({ sql }) => /INSERT INTO analysis_jobs/iu.test(sql))?.bindings)
+      .toContain("content_only");
+  });
+
+  it("requireSavedFramework=false 允许内置题目或已删模板的失败作文预览与提交，applyCurrentFramework=true 缺模板时安全跳过", async () => {
+    const database = {
+      prepare: vi.fn((sql: string) => {
+        if (/^\s*SELECT/iu.test(sql) && sql.includes("FROM reviews")) {
+          return statement(sql, {
+            all: vi.fn(async () => ({ results: [reviewRow({ status: "failed", report: null })] })),
+            first: vi.fn(async () => reviewRow({ status: "failed", report: null })),
+          });
+        }
+        return statement(sql, { all: vi.fn(async () => ({ results: [] })) });
+      }),
+      batch: vi.fn(async (batchStatements: D1ReanalysisStatement[]) =>
+        batchStatements.map(() => ({ meta: { changes: 1 } }))),
+    } as unknown as D1Database;
+    vi.spyOn(globalThis.crypto, "randomUUID").mockReturnValue("job-preset");
+
+    const preview = await new D1Reanalysis(database).preview(OWNER, [REVIEW], { requireSavedFramework: false });
+    expect(preview).toEqual({
+      matched: [{
+        reviewId: REVIEW,
+        studentName: "小明",
+        title: "春天",
+        expectedRevision: 3,
+      }],
+      skipped: [],
+    });
+
+    await expect(new D1Reanalysis(database).commitBatch(OWNER, [{
+      reviewId: REVIEW,
+      expectedRevision: 3,
+    }], { applyCurrentFramework: false })).resolves.toEqual({
+      submitted: [{ reviewId: REVIEW, jobId: "job-preset", revision: 4 }],
+      skipped: [],
+    });
+
+    await expect(new D1Reanalysis(database).commitBatch(OWNER, [{
+      reviewId: REVIEW,
+      expectedRevision: 3,
+    }], { applyCurrentFramework: true })).resolves.toEqual({
+      submitted: [],
+      skipped: [{
+        reviewId: REVIEW,
+        studentName: "小明",
+        title: "春天",
+        code: "FRAMEWORK_NOT_FOUND",
+        reason: "没有找到同名的已保存题目框架",
+      }],
+    });
+  });
 });

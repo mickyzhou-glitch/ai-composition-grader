@@ -28,8 +28,12 @@ function toPublicJobView(job: AnalysisJobRecord): PublicAnalysisJobView {
 export class ReanalysisService {
   constructor(private readonly repository: ReanalysisRepository) {}
 
-  preview(ownerId: string, reviewIds: string[]): BatchReanalysisPreview {
-    return this.repository.preview(ownerId, reviewIds);
+  preview(
+    ownerId: string,
+    reviewIds: string[],
+    options?: { requireSavedFramework?: boolean },
+  ): BatchReanalysisPreview {
+    return this.repository.preview(ownerId, reviewIds, options);
   }
 
   rejectReview(

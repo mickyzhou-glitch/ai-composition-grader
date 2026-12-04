@@ -12,6 +12,9 @@ import type { AnalysisJobMode } from "./cloud-analysis-pipeline";
 // before the platform stops the consumer can still be saved, and so the
 // scheduled recovery does not fail a run that is still executing.
 export const MAX_CLOUD_ANALYSIS_RUN_MS = 16 * 60_000;
+/** Per-stage lease renewed on stage transitions and periodic heartbeats so crashed isolates recover faster than 16 minutes without killing long content runs. */
+export const STAGE_LEASE_MS = 8 * 60_000;
+export const STAGE_HEARTBEAT_INTERVAL_MS = 2 * 60_000;
 // A healthy batch of essays can wait in the queue while earlier essays finish.
 // Only recover queued jobs that have been waiting far past normal batch latency
 // (e.g. a dropped or never-dispatched queue message).
@@ -31,7 +34,9 @@ interface JobRow {
   error_code: string | null;
   message?: string | null;
   created_at: number;
+  available_at?: number | null;
   started_at?: number | null;
+  lease_expires_at?: number | null;
   finished_at: number | null;
 }
 
@@ -79,11 +84,15 @@ export class D1AnalysisJobs {
     scope?: { ownerId: string; reviewId: string },
   ): Promise<number> {
     const expired = `(
-        (analysis_jobs.status = 'running' AND COALESCE(analysis_jobs.started_at, analysis_jobs.created_at) <= ?)
-        OR (analysis_jobs.status = 'queued' AND analysis_jobs.created_at <= ?)
+        (analysis_jobs.status = 'running' AND (
+          (analysis_jobs.lease_expires_at IS NOT NULL AND analysis_jobs.lease_expires_at <= ?)
+          OR COALESCE(analysis_jobs.started_at, analysis_jobs.created_at) <= ?
+        ))
+        OR (analysis_jobs.status = 'queued' AND COALESCE(analysis_jobs.available_at, analysis_jobs.created_at) <= ?)
       )
       ${scope ? "AND analysis_jobs.owner_id = ? AND analysis_jobs.review_id = ?" : ""}`;
     const bindings = [
+      now,
       now - MAX_CLOUD_ANALYSIS_RUN_MS,
       now - MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS,
       ...(scope ? [scope.ownerId, scope.reviewId] : []),
@@ -232,7 +241,7 @@ export class D1AnalysisJobs {
 
   private async active(ownerId: string, reviewId: string): Promise<unknown | null> {
     const query = this.database.prepare(`
-      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, started_at, finished_at
+      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, available_at, started_at, lease_expires_at, finished_at
       FROM analysis_jobs
       WHERE owner_id = ? AND review_id = ? AND status IN ('queued', 'running')
       ORDER BY created_at DESC, id DESC LIMIT 1
@@ -247,7 +256,7 @@ export class D1AnalysisJobs {
 
   async latest(ownerId: string, reviewId: string): Promise<unknown | null> {
     const query = this.database.prepare(`
-      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, started_at, finished_at FROM analysis_jobs
+      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, available_at, started_at, lease_expires_at, finished_at FROM analysis_jobs
       WHERE owner_id = ? AND review_id = ? ORDER BY created_at DESC, id DESC LIMIT 1
     `).bind(ownerId, reviewId);
     let row = await query.first<JobRow>();
@@ -315,13 +324,23 @@ export class D1AnalysisJobs {
   }
 }
 
+export function isRunningJobExpired(
+  row: { started_at?: number | null; created_at: number; lease_expires_at?: number | null },
+  now = Date.now(),
+): boolean {
+  if (typeof row.lease_expires_at === "number" && row.lease_expires_at <= now) {
+    return true;
+  }
+  return (row.started_at ?? row.created_at) <= now - MAX_CLOUD_ANALYSIS_RUN_MS;
+}
+
 function isExpired(row: JobRow): boolean {
   const now = Date.now();
   if (row.status === "running") {
-    return (row.started_at ?? row.created_at) <= now - MAX_CLOUD_ANALYSIS_RUN_MS;
+    return isRunningJobExpired(row, now);
   }
   if (row.status === "queued") {
-    return row.created_at <= now - MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS;
+    return (row.available_at ?? row.created_at) <= now - MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS;
   }
   return false;
 }

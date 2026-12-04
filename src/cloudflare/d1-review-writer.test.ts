@@ -351,4 +351,20 @@ describe("D1ReviewWriter", () => {
       "images/original.jpg", "images/annotation.jpg", "images/ai.jpg",
     ]);
   });
+
+  it("删除含旧版缓存 PDF 的记录时一并返回 pdf_path 供 R2 清理", async () => {
+    const database = {
+      prepare: vi.fn((query: string) => ({
+        bind: vi.fn(() => ({
+          all: vi.fn().mockResolvedValue({ results: query.includes("original_path") ? [{ original_path: "images/original.jpg", annotation_path: "images/annotation.jpg", ai_path: "images/ai.jpg" }] : [] }),
+          first: vi.fn().mockResolvedValue(query.startsWith("SELECT id") ? { id: "review-legacy", pdf_path: "pdf/legacy.pdf" } : null),
+        })),
+      })),
+      batch: vi.fn().mockResolvedValue([]),
+    } as unknown as D1Database;
+
+    await expect(new D1ReviewWriter(database).deleteReview("teacher-1", "review-legacy")).resolves.toEqual([
+      "images/original.jpg", "images/annotation.jpg", "images/ai.jpg", "pdf/legacy.pdf",
+    ]);
+  });
 });

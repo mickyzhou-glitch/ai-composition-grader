@@ -297,7 +297,11 @@ export class VisionOcrAdapter {
       throw new TypeError(`imageUrls must contain 1 to ${MAX_REVIEW_IMAGES} pages`);
     }
     const { client, model, baseUrl } = await roleClient(this.settings, this.clientFactory, "vision");
-    const retryMaxTokens = isGeminiBaseUrl(baseUrl) ? GEMINI_VISION_RETRY_MAX_TOKENS : VISION_RETRY_MAX_TOKENS;
+    const isGemini = isGeminiBaseUrl(baseUrl);
+    const isDeepSeek = (() => {
+      try { return new URL(baseUrl).hostname.toLowerCase() === "api.deepseek.com"; } catch { return false; }
+    })();
+    const retryMaxTokens = isGemini ? GEMINI_VISION_RETRY_MAX_TOKENS : VISION_RETRY_MAX_TOKENS;
     const baseMessages = [
       { role: "system", content: OCR_PROMPT },
       {
@@ -309,11 +313,27 @@ export class VisionOcrAdapter {
       },
     ];
 
-    const first = await completionJsonWithFinish(client, {
-      model,
-      response_format: { type: "json_object" },
-      messages: baseMessages,
-    });
+    let first: { content: string; truncated: boolean };
+    try {
+      first = await completionJsonWithFinish(client, {
+        model,
+        max_tokens: retryMaxTokens,
+        ...(isGemini ? { reasoning_effort: "low" as const } : {}),
+        ...(isDeepSeek ? { thinking: { type: "disabled" as const } } : {}),
+        response_format: { type: "json_object" },
+        messages: baseMessages,
+      });
+    } catch (error) {
+      if (error instanceof AiAdapterError && error.upstreamStatus === 400) {
+        first = await completionJsonWithFinish(client, {
+          model,
+          response_format: { type: "json_object" },
+          messages: baseMessages,
+        });
+      } else {
+        throw error;
+      }
+    }
 
     let firstError: unknown;
     if (!first.truncated) {
