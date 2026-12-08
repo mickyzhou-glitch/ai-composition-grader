@@ -112,4 +112,49 @@ describe("AppHeader", () => {
     renderHeader();
     expect(screen.getByRole("link", { name: "长期批改规则" })).not.toHaveTextContent(/\d/u);
   });
+
+  it("测量顶栏高度并同步到根元素 --app-header-height，尺寸变化时自动更新", () => {
+    document.documentElement.style.removeProperty("--app-header-height");
+    const callbacks: ResizeObserverCallback[] = [];
+    const disconnect = vi.fn();
+    class FakeResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        callbacks.push(callback);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        disconnect();
+      }
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    let currentHeight = 68.4;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 1200,
+      bottom: currentHeight,
+      width: 1200,
+      height: currentHeight,
+      toJSON: () => ({}),
+    }));
+
+    const view = renderHeader("admin");
+    try {
+      expect(document.documentElement.style.getPropertyValue("--app-header-height")).toBe("69px");
+
+      currentHeight = 115.2;
+      callbacks[0]?.([], {} as ResizeObserver);
+      expect(document.documentElement.style.getPropertyValue("--app-header-height")).toBe("116px");
+
+      view.unmount();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      document.documentElement.style.removeProperty("--app-header-height");
+    }
+  });
 });

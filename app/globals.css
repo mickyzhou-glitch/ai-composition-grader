@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 :root {
+  --app-header-height: 69px;
   --paper: #f5f7f6;
   --ivory: #ffffff;
   --surface: #ffffff;
@@ -501,8 +502,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .status-badge--needs_better_images, .status-badge--failed, .status-badge--rejected { background: var(--danger-soft); color: var(--danger); border: 1px solid #efc8c3; }
 
 /* ── Batch Review Workspace ── */
-.batch-review-shell { min-height: 100dvh; }
-.batch-review-page { flex: 1; min-height: calc(100dvh - 68px); background: var(--paper); }
+.batch-review-shell { min-height: 100vh; min-height: 100dvh; }
+.batch-review-page {
+  flex: 1;
+  min-height: calc(100vh - var(--app-header-height, 69px));
+  min-height: calc(100dvh - var(--app-header-height, 69px));
+  background: var(--paper);
+}
 .batch-review-topbar {
   min-height: 68px;
   padding: 12px 24px;
@@ -541,10 +547,39 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .batch-review-layout {
   display: grid;
-  grid-template-columns: minmax(200px, 252px) minmax(360px, 1.05fr) minmax(360px, .95fr);
+  grid-template-columns: minmax(180px, 252px) minmax(280px, 1.05fr) minmax(280px, .95fr);
   grid-template-rows: auto minmax(0, 1fr);
-  height: calc(100dvh - 136px);
-  min-height: 560px;
+  height: calc(100vh - var(--app-header-height, 69px));
+  height: calc(100dvh - var(--app-header-height, 69px));
+  min-height: 0;
+}
+
+@media (min-width: 769px) and (min-height: 600px) {
+  .batch-review-shell--review {
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .batch-review-shell--review .batch-review-page {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .batch-review-shell--review .batch-review-topbar,
+  .batch-review-shell--review .batch-review-page > .error-banner,
+  .batch-review-shell--review .batch-review-page > .revision-job-notice {
+    flex-shrink: 0;
+  }
+  .batch-review-shell--review .batch-review-layout {
+    flex: 1 1 0%;
+    height: auto;
+    min-height: 0;
+  }
+  .batch-review-shell--review .batch-review-actionbar {
+    position: static;
+    top: auto;
+  }
 }
 .batch-queue, .batch-essay-pane, .batch-report-pane { min-width: 0; min-height: 0; overflow: auto; }
 .batch-queue { grid-row: 1 / 3; padding: 16px 14px; border-right: 1px solid var(--line); background: var(--surface); }
@@ -590,8 +625,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   grid-column: 2 / 4;
   grid-row: 1;
   position: sticky;
-  top: 0;
-  z-index: 10;
+  top: var(--app-header-height, 69px);
+  z-index: 25;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -600,7 +635,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   padding: 10px 20px;
   border-bottom: 1px solid var(--line);
   background: rgb(255 255 255 / 94%);
+  -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-sm);
 }
 .batch-review-actionbar span { color: var(--muted); font-size: .85rem; }
 .batch-review-actionbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }

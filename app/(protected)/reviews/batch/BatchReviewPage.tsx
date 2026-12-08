@@ -882,7 +882,7 @@ export function BatchReviewPage() {
     }
   }
 
-  return <div className="app-shell batch-review-shell">
+  return <div className={view === "review" ? "app-shell batch-review-shell batch-review-shell--review" : "app-shell batch-review-shell"}>
     <AppHeader />
     <main className="batch-review-page">
       <header className="batch-review-topbar">

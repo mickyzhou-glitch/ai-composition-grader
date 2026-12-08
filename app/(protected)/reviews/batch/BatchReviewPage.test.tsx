@@ -209,10 +209,20 @@ describe("BatchReviewPage", () => {
     expect(screen.getByRole("textbox", { name: "内容建议（仅当前文章）" })).toHaveValue("");
   });
 
-  it("审核操作栏在三栏上方，底部不再有重复按钮", async () => {
+  it("审核操作栏在三栏上方，底部不再有重复按钮，连续审核态锁定工作台类名且切换导出清单后解除", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const globalsCss = fs.readFileSync(path.resolve(process.cwd(), "app/globals.css"), "utf8");
+    const actionbarRule = globalsCss.match(/^\.batch-review-actionbar\s*\{[^}]*\}/m)?.[0] ?? "";
+    expect(actionbarRule).toContain("position: sticky;");
+    expect(actionbarRule).toContain("top: var(--app-header-height");
+
     mockReviewApi([queueItem("review-1", "张小明", 1)], { currentReport: paragraphReport });
+    const user = userEvent.setup();
     const { container } = render(<BatchReviewPage />);
     await screen.findByRole("textbox", { name: "第 1 段改后全段" });
+    const shell = container.querySelector(".batch-review-shell")!;
+    expect(shell).toHaveClass("batch-review-shell--review");
     const toolbar = screen.getByRole("toolbar", { name: "审核操作" });
     expect(toolbar).toHaveClass("batch-review-actionbar");
     expect(toolbar).toHaveTextContent("修改将在审核确认时保存");
@@ -224,6 +234,9 @@ describe("BatchReviewPage", () => {
     const essayPane = layout.querySelector(".batch-essay-pane")!;
     expect(toolbar.compareDocumentPosition(essayPane) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(container.querySelector("footer.batch-review-footer, .batch-review-footer")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: /已复核待导出清单/ }));
+    expect(shell).not.toHaveClass("batch-review-shell--review");
   });
 
   it("preserves unsaved edits when class filtering keeps the current review visible", async () => {

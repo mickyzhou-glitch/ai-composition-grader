@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 
 import { apiFetch, errorMessage } from "../lib/api";
@@ -15,6 +15,33 @@ export function AppHeader({ compact = false, userRole }: { compact?: boolean; us
   const pendingRules = usePendingRules()?.count ?? 0;
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const element = headerRef.current;
+    if (!element || typeof document === "undefined") return;
+
+    const syncHeaderHeight = () => {
+      const target = headerRef.current;
+      if (!target) return;
+      const height = Math.ceil(target.getBoundingClientRect().height);
+      if (height > 0) {
+        document.documentElement.style.setProperty("--app-header-height", `${height}px`);
+      }
+    };
+
+    syncHeaderHeight();
+    const observer = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => syncHeaderHeight())
+      : null;
+    observer?.observe(element);
+    window.addEventListener("resize", syncHeaderHeight);
+
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", syncHeaderHeight);
+    };
+  }, []);
 
   async function logout() {
     setLoggingOut(true);
@@ -30,7 +57,7 @@ export function AppHeader({ compact = false, userRole }: { compact?: boolean; us
   }
 
   return (
-    <header className={compact ? "app-header app-header--compact" : "app-header"}>
+    <header ref={headerRef} className={compact ? "app-header app-header--compact" : "app-header"}>
       <div className="app-header-inner">
         <Link className="wordmark" href="/" aria-label="返回批改历史首页">
           <span className="seal" aria-hidden="true">批</span>
