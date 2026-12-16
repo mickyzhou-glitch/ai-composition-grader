@@ -26,6 +26,13 @@ export interface AdminSecurityEventView {
   createdAt: string;
 }
 
+export interface AdminAccountContentModelView {
+  mode: "profile" | "default";
+  profileId: string | null;
+  profileName: string | null;
+  model: string | null;
+}
+
 export interface AdminAccountView {
   id: string;
   username: string;
@@ -38,6 +45,7 @@ export interface AdminAccountView {
   rateLimited: boolean;
   consecutiveFailures15m: number;
   activityLevel: AccountActivityLevel;
+  contentModel?: AdminAccountContentModelView;
   createdAt: string;
   updatedAt: string;
   login: {
@@ -190,6 +198,7 @@ export class D1AdminAccounts {
       opinionRows,
       lastLoginEventRows,
       recentEventRows,
+      contentProfileBindingRows,
     ] = await Promise.all([
       this.database.prepare(`
         SELECT users.id, users.username, users.role, users.must_change_password,
@@ -338,6 +347,17 @@ export class D1AdminAccounts {
         metadata: string;
         created_at: number;
       }>(),
+      this.database.prepare(`
+        SELECT pu.user_id, p.id AS profile_id, p.name AS profile_name, p.model AS profile_model
+        FROM content_model_profile_users AS pu
+        INNER JOIN content_model_profiles AS p ON p.id = pu.profile_id
+        WHERE p.enabled = 1
+      `).all<{
+        user_id: string;
+        profile_id: string;
+        profile_name: string;
+        profile_model: string;
+      }>().catch(() => ({ results: [] as Array<{ user_id: string; profile_id: string; profile_name: string; profile_model: string }> })),
     ]);
 
     const sessionsByUser = new Map((sessionRows.results ?? []).map((row) => [row.user_id, row]));
@@ -348,6 +368,7 @@ export class D1AdminAccounts {
     const assignmentsByOwner = new Map((assignmentRows.results ?? []).map((row) => [row.owner_id, row.count]));
     const opinionsByOwner = new Map((opinionRows.results ?? []).map((row) => [row.owner_id, row]));
     const loginEventsByUser = new Map((lastLoginEventRows.results ?? []).map((row) => [row.user_id, row]));
+    const contentProfileByUser = new Map((contentProfileBindingRows.results ?? []).map((row) => [row.user_id, row]));
 
     const consecutiveFailures = new Map<string, { count: number; locked: boolean }>();
     for (const row of recentAttemptRows.results ?? []) {
@@ -388,6 +409,7 @@ export class D1AdminAccounts {
       const archivedJob = archivedJobsByOwner.get(user.id);
       const opinion = opinionsByOwner.get(user.id);
       const loginEvent = loginEventsByUser.get(user.id);
+      const contentProfile = contentProfileByUser.get(user.id);
 
       const activeSessions = Number(session?.active_sessions ?? 0);
       const lastSeenMs = session?.last_seen_at ?? null;
@@ -431,6 +453,19 @@ export class D1AdminAccounts {
         rateLimited,
         consecutiveFailures15m: failureStreak,
         activityLevel,
+        contentModel: contentProfile
+          ? {
+              mode: "profile",
+              profileId: contentProfile.profile_id,
+              profileName: contentProfile.profile_name,
+              model: contentProfile.profile_model,
+            }
+          : {
+              mode: "default",
+              profileId: null,
+              profileName: null,
+              model: null,
+            },
         createdAt: new Date(user.created_at).toISOString(),
         updatedAt: new Date(user.updated_at).toISOString(),
         login: {

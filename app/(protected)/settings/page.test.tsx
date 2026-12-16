@@ -90,4 +90,172 @@ describe("设置页", () => {
       model: "writer-2",
     });
   });
+
+  it("支持新增专属分析模型、勾选账号、测试连接、保存、停用与删除", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          vision: { baseUrl: "https://vision.example.com/v1", model: "vision", keyConfigured: true },
+          content: { baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", keyConfigured: true },
+          contentProfiles: [],
+          assignableAccounts: [
+            { id: "teacher-1", username: "teacher01", role: "teacher", enabled: true },
+            { id: "teacher-2", username: "teacher02", role: "teacher", enabled: true },
+          ],
+        },
+      }))
+      // 测试连接
+      .mockImplementationOnce(() => response({ ok: true, data: { connected: true } }))
+      // 新建保存
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          id: "prof-gemini",
+          name: "Gemini 专属",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+          model: "gemini-2.5-pro",
+          keyConfigured: true,
+          enabled: true,
+          userIds: ["teacher-1"],
+          updatedAt: "2026-12-16T09:00:00.000Z",
+        },
+      }, 201))
+      // 停用保存
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          id: "prof-gemini",
+          name: "Gemini 专属",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+          model: "gemini-2.5-pro",
+          keyConfigured: true,
+          enabled: false,
+          userIds: ["teacher-1"],
+          updatedAt: "2026-12-16T09:05:00.000Z",
+        },
+      }))
+      // 删除规则
+      .mockImplementationOnce(() => response({ ok: true, data: { deleted: true } }));
+
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    expect(await screen.findByText(/默认兜底：未单独指定专属模型的账号均使用此模型/u)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "新增专属分析模型" }));
+
+    await user.type(screen.getByLabelText("规则名称"), "Gemini 专属");
+    await user.type(screen.getByLabelText("专属服务地址"), "https://generativelanguage.googleapis.com/v1beta/openai");
+    await user.type(screen.getByLabelText("专属模型名称"), "gemini-2.5-pro");
+    await user.type(screen.getByLabelText("专属 API Key"), "gemini-secret-key");
+    await user.click(screen.getByLabelText(/teacher01/u));
+
+    await user.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("连接成功");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/settings/content-profiles/test");
+    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-2.5-pro",
+      apiKey: "gemini-secret-key",
+    });
+
+    await user.click(screen.getByRole("button", { name: "保存规则" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("专属分析模型「Gemini 专属」已保存");
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/settings/content-profiles");
+    expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe("POST");
+    expect(JSON.parse((fetchMock.mock.calls[2][1] as RequestInit).body as string)).toEqual({
+      name: "Gemini 专属",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-2.5-pro",
+      apiKey: "gemini-secret-key",
+      enabled: true,
+      userIds: ["teacher-1"],
+    });
+    // 保存后 API Key 输入框应清空，不回显密钥
+    expect(screen.getByLabelText("专属 API Key")).toHaveValue("");
+
+    // 停用规则并再次保存（不传 apiKey）
+    await user.click(screen.getByLabelText("启用规则 Gemini 专属"));
+    await user.click(screen.getByRole("button", { name: "保存规则" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    expect(fetchMock.mock.calls[3][0]).toBe("/api/settings/content-profiles/prof-gemini");
+    expect((fetchMock.mock.calls[3][1] as RequestInit).method).toBe("PUT");
+    expect(JSON.parse((fetchMock.mock.calls[3][1] as RequestInit).body as string)).toEqual({
+      name: "Gemini 专属",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-2.5-pro",
+      enabled: false,
+      userIds: ["teacher-1"],
+    });
+
+    // 删除规则
+    await user.click(screen.getByRole("button", { name: "删除规则" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5));
+    expect(fetchMock.mock.calls[4][0]).toBe("/api/settings/content-profiles/prof-gemini");
+    expect((fetchMock.mock.calls[4][1] as RequestInit).method).toBe("DELETE");
+    expect(await screen.findByText(/暂未配置账号专属分析模型/u)).toBeInTheDocument();
+  });
+
+  it("勾选已绑定其他规则的账号时给出迁移提示，并在保存后自动从原规则解绑", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          vision: { baseUrl: "https://vision.example.com/v1", model: "vision", keyConfigured: true },
+          content: { baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", keyConfigured: true },
+          contentProfiles: [
+            {
+              id: "prof-a",
+              name: "规则 A",
+              baseUrl: "https://a.example.com/v1",
+              model: "model-a",
+              keyConfigured: true,
+              enabled: true,
+              userIds: ["teacher-1"],
+              updatedAt: "2026-12-16T08:00:00.000Z",
+            },
+          ],
+          assignableAccounts: [
+            { id: "teacher-1", username: "teacher01", role: "teacher", enabled: true },
+          ],
+        },
+      }))
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          id: "prof-b",
+          name: "规则 B",
+          baseUrl: "https://b.example.com/v1",
+          model: "model-b",
+          keyConfigured: true,
+          enabled: true,
+          userIds: ["teacher-1"],
+          updatedAt: "2026-12-16T09:00:00.000Z",
+        },
+      }, 201));
+
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    await screen.findByDisplayValue("规则 A");
+    await user.click(screen.getByRole("button", { name: "新增专属分析模型" }));
+
+    const cards = screen.getAllByRole("form");
+    const draftCard = cards[1]!;
+    const { within } = await import("@testing-library/react");
+    const inDraft = within(draftCard);
+    await user.type(inDraft.getByLabelText("规则名称"), "规则 B");
+    await user.type(inDraft.getByLabelText("专属服务地址"), "https://b.example.com/v1");
+    await user.type(inDraft.getByLabelText("专属模型名称"), "model-b");
+    await user.type(inDraft.getByLabelText("专属 API Key"), "key-b");
+    await user.click(inDraft.getByLabelText(/teacher01/u));
+
+    expect(inDraft.getByText(/保存后将从「规则 A」移入当前规则/u)).toBeInTheDocument();
+    await user.click(inDraft.getByRole("button", { name: "保存规则" }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const cardA = within(screen.getByRole("form", { name: "专属分析模型 规则 A" }));
+    expect(cardA.getByText("适用账号（已选 0 个）")).toBeInTheDocument();
+  });
 });

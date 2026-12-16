@@ -27,6 +27,39 @@ export const settings = sqliteTable("settings", {
     .default(sql`(unixepoch() * 1000)`),
 });
 
+export const contentModelProfiles = sqliteTable(
+  "content_model_profiles",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    baseUrl: text("base_url").notNull(),
+    model: text("model").notNull(),
+    encryptedApiKey: text("encrypted_api_key"),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    check("content_model_profiles_enabled_check", sql`${table.enabled} IN (0, 1)`),
+  ],
+);
+
+export const contentModelProfileUsers = sqliteTable(
+  "content_model_profile_users",
+  {
+    userId: text("user_id")
+      .primaryKey()
+      .references(() => users.id, { onDelete: "cascade" }),
+    profileId: text("profile_id")
+      .notNull()
+      .references(() => contentModelProfiles.id, { onDelete: "cascade" }),
+    assignedAt: integer("assigned_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    index("content_model_profile_users_profile_id_idx").on(table.profileId),
+  ],
+);
+
 export type UserRole = "admin" | "teacher";
 
 export const users = sqliteTable(

@@ -111,6 +111,12 @@ const sampleOverview = {
       rateLimited: true,
       consecutiveFailures15m: 8,
       activityLevel: "active_7d",
+      contentModel: {
+        mode: "profile",
+        profileId: "prof-gemini",
+        profileName: "Gemini 专属",
+        model: "gemini-2.5-pro",
+      },
       createdAt: "2026-10-15T00:00:00.000Z",
       updatedAt: "2026-11-20T08:00:00.000Z",
       login: {
@@ -172,6 +178,8 @@ describe("管理员账号与活跃监控页", () => {
     expect(screen.getByRole("heading", { name: "micky" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "teacher_wang" })).toBeInTheDocument();
     expect(screen.getByText("共 14 篇")).toBeInTheDocument();
+    expect(screen.getByText("专属：Gemini 专属 (gemini-2.5-pro)")).toBeInTheDocument();
+    expect(screen.getByText("默认分析模型")).toBeInTheDocument();
     expect(screen.getByText("登录锁定（连错 8 次）")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "解除登录锁定" })).toBeEnabled();
 

@@ -30,6 +30,12 @@ import { aiRequestHeaders } from "../src/cloudflare/ai-request-headers";
 import { createWorkerOpenAIClient, readBoundedJson, upstreamErrorDetail } from "../src/cloudflare/worker-openai-client";
 import { D1ImageWriter } from "../src/cloudflare/d1-image-writer";
 import { D1SecurityEvents } from "../src/cloudflare/d1-admin-accounts";
+import {
+  ContentModelProfileError,
+  D1ContentModelProfiles,
+  normalizeProfileName,
+  normalizeProfileUserIds,
+} from "../src/cloudflare/d1-content-model-profiles";
 import { handleWorkerAdmin } from "../src/cloudflare/worker-admin-routes";
 import { authenticatedWorkerUser, handleWorkerAuth } from "../src/cloudflare/worker-auth-routes";
 import { isGeminiBaseUrl, redactAiSecrets } from "../src/ai/ai-client-options";
@@ -390,8 +396,8 @@ async function testAiConnection(input: { baseUrl: string; model: string; apiKey:
   }
 }
 
-function workerAiSettings(env: WorkerEnv) {
-  return createWorkerAiSettingsSource(env);
+function workerAiSettings(env: WorkerEnv, userId?: string) {
+  return createWorkerAiSettingsSource(env, userId ? { userId } : undefined);
 }
 
 /** 把老师刚提交的原话存为候选长期规则；失败只记日志，不影响主流程。 */
@@ -513,22 +519,34 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     });
     if (adminResponse) return adminResponse;
     const settingsEndpoint = url.pathname === "/api/settings"
-      || /^\/api\/settings\/(?:vision|content)(?:\/test)?$/u.test(url.pathname);
+      || /^\/api\/settings\/(?:vision|content)(?:\/test)?$/u.test(url.pathname)
+      || url.pathname === "/api/settings/content-profiles"
+      || url.pathname === "/api/settings/content-profiles/test"
+      || /^\/api\/settings\/content-profiles\/[^/]+$/u.test(url.pathname);
     if (settingsEndpoint && user && user.role !== "admin") {
       return apiError("FORBIDDEN", "Administrator access required", 403);
     }
     if (url.pathname === "/api/settings" && request.method === "GET") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
-      const { results = [] } = await env.DB.prepare(
-        "SELECT role, base_url, model, encrypted_api_key FROM settings WHERE role IN ('vision', 'content')",
-      ).all<{ role: "vision" | "content"; base_url: string; model: string; encrypted_api_key: string | null }>();
-      const data = Object.fromEntries(results.map((setting) => [setting.role, {
-        baseUrl: setting.base_url,
-        model: setting.model,
-        keyConfigured: setting.encrypted_api_key !== null || Boolean(
-          setting.role === "vision" ? env.VISION_AI_API_KEY || env.AI_API_KEY : env.CONTENT_AI_API_KEY || env.AI_API_KEY,
-        ),
-      }]));
+      const profilesRepo = new D1ContentModelProfiles(env.DB);
+      const [{ results = [] }, contentProfiles, assignableAccounts] = await Promise.all([
+        env.DB.prepare(
+          "SELECT role, base_url, model, encrypted_api_key FROM settings WHERE role IN ('vision', 'content')",
+        ).all<{ role: "vision" | "content"; base_url: string; model: string; encrypted_api_key: string | null }>(),
+        profilesRepo.listProfiles(),
+        profilesRepo.listAssignableAccounts(),
+      ]);
+      const data = {
+        ...Object.fromEntries(results.map((setting) => [setting.role, {
+          baseUrl: setting.base_url,
+          model: setting.model,
+          keyConfigured: setting.encrypted_api_key !== null || Boolean(
+            setting.role === "vision" ? env.VISION_AI_API_KEY || env.AI_API_KEY : env.CONTENT_AI_API_KEY || env.AI_API_KEY,
+          ),
+        }])),
+        contentProfiles,
+        assignableAccounts,
+      };
       return Response.json({ ok: true, data });
     }
     const settingMatch = /^\/api\/settings\/(vision|content)$/u.exec(url.pathname);
@@ -571,6 +589,185 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
         if (error instanceof Error && error.message === "AI_SETTINGS_INCOMPLETE") return apiError("AI_SETTINGS_INCOMPLETE", "请先填写 API Key", 400);
         const detail = error instanceof AiConnectionTestError && error.detail ? `（${error.detail}）` : "";
         return apiError("AI_CONNECTION_FAILED", `AI 服务连接失败，请检查地址、模型和密钥${detail}`, 502);
+      }
+    }
+    if (url.pathname === "/api/settings/content-profiles" && request.method === "POST") {
+      if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      try {
+        const body = await request.json() as {
+          name?: unknown;
+          baseUrl?: unknown;
+          model?: unknown;
+          apiKey?: unknown;
+          enabled?: unknown;
+          userIds?: unknown;
+        };
+        const name = normalizeProfileName(body.name);
+        if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+          return apiError("VALIDATION_ERROR", "启用状态参数无效", 400);
+        }
+        const enabled = body.enabled ?? true;
+        const userIds = normalizeProfileUserIds(body.userIds);
+        if (body.apiKey !== undefined && typeof body.apiKey !== "string") {
+          return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+        }
+        const trimmedKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+        if (!trimmedKey) {
+          return apiError("AI_SETTINGS_INCOMPLETE", "新建专属分析模型必须填写 API Key", 400);
+        }
+        const candidate = normalizeSettingsCandidate(
+          { baseUrl: body.baseUrl, model: body.model, apiKey: trimmedKey },
+          url.origin,
+        );
+        const encryptedApiKey = await sealSetting(candidate.apiKey!, env.AUTH_PROOF_ENCRYPTION_KEY);
+        const created = await new D1ContentModelProfiles(env.DB).create({
+          name,
+          baseUrl: candidate.baseUrl,
+          model: candidate.model,
+          encryptedApiKey,
+          enabled,
+          userIds,
+        });
+        return Response.json({ ok: true, data: created }, { status: 201 });
+      } catch (error) {
+        if (error instanceof ContentModelProfileError) {
+          return apiError(error.code, error.message, error.status);
+        }
+        return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+      }
+    }
+    if (url.pathname === "/api/settings/content-profiles/test" && request.method === "POST") {
+      if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      let candidate: { baseUrl: string; model: string; apiKey?: string };
+      let profileId: string | null = null;
+      try {
+        const body = await request.json() as {
+          profileId?: unknown;
+          baseUrl?: unknown;
+          model?: unknown;
+          apiKey?: unknown;
+        };
+        if (body.apiKey !== undefined && typeof body.apiKey !== "string") {
+          return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+        }
+        const trimmedKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+        candidate = normalizeSettingsCandidate(
+          {
+            baseUrl: body.baseUrl,
+            model: body.model,
+            ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+          },
+          url.origin,
+        );
+        if (body.profileId !== undefined && body.profileId !== null && body.profileId !== "") {
+          if (typeof body.profileId !== "string" || !reanalysisRouteIdPattern.test(body.profileId)) {
+            return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+          }
+          profileId = body.profileId;
+        }
+      } catch {
+        return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+      }
+      try {
+        let apiKey = candidate.apiKey ?? null;
+        if (!apiKey) {
+          if (!profileId) {
+            return apiError("AI_SETTINGS_INCOMPLETE", "请先填写 API Key", 400);
+          }
+          const stored = await new D1ContentModelProfiles(env.DB).findById(profileId);
+          if (!stored) {
+            return apiError("PROFILE_NOT_FOUND", "专属分析模型规则不存在", 404);
+          }
+          if (!sameSettingsOrigin(stored.base_url, candidate.baseUrl)) {
+            return apiError("AI_SETTINGS_INCOMPLETE", "更换服务地址时请重新填写 API Key", 400);
+          }
+          if (!stored.encrypted_api_key) {
+            return apiError("AI_SETTINGS_INCOMPLETE", "请先填写 API Key", 400);
+          }
+          apiKey = (await openSetting(stored.encrypted_api_key, env.AUTH_PROOF_ENCRYPTION_KEY)).trim() || null;
+        }
+        if (!apiKey) {
+          return apiError("AI_SETTINGS_INCOMPLETE", "请先填写 API Key", 400);
+        }
+        await testAiConnection({ baseUrl: candidate.baseUrl, model: candidate.model, apiKey, role: "content" });
+        return Response.json({ ok: true, data: { connected: true } });
+      } catch (error) {
+        if (error instanceof Error && error.message === "AI_SETTINGS_INCOMPLETE") {
+          return apiError("AI_SETTINGS_INCOMPLETE", "请先填写 API Key", 400);
+        }
+        const detail = error instanceof AiConnectionTestError && error.detail ? `（${error.detail}）` : "";
+        return apiError("AI_CONNECTION_FAILED", `AI 服务连接失败，请检查地址、模型和密钥${detail}`, 502);
+      }
+    }
+    const contentProfileMatch = /^\/api\/settings\/content-profiles\/([^/]+)$/u.exec(url.pathname);
+    if (contentProfileMatch && (request.method === "PUT" || request.method === "DELETE")) {
+      if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      const profileId = decodeURIComponent(contentProfileMatch[1]!);
+      if (profileId === "test" || !reanalysisRouteIdPattern.test(profileId)) {
+        return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+      }
+      const profilesRepo = new D1ContentModelProfiles(env.DB);
+      if (request.method === "DELETE") {
+        const deleted = await profilesRepo.delete(profileId);
+        return deleted
+          ? Response.json({ ok: true, data: { deleted: true } })
+          : apiError("PROFILE_NOT_FOUND", "专属分析模型规则不存在", 404);
+      }
+      try {
+        const body = await request.json() as {
+          name?: unknown;
+          baseUrl?: unknown;
+          model?: unknown;
+          apiKey?: unknown;
+          enabled?: unknown;
+          userIds?: unknown;
+        };
+        const name = normalizeProfileName(body.name);
+        if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+          return apiError("VALIDATION_ERROR", "启用状态参数无效", 400);
+        }
+        const userIds = normalizeProfileUserIds(body.userIds);
+        if (body.apiKey !== undefined && typeof body.apiKey !== "string") {
+          return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+        }
+        const trimmedKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+        const candidate = normalizeSettingsCandidate(
+          {
+            baseUrl: body.baseUrl,
+            model: body.model,
+            ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+          },
+          url.origin,
+        );
+        const existing = await profilesRepo.findById(profileId);
+        if (!existing) {
+          return apiError("PROFILE_NOT_FOUND", "专属分析模型规则不存在", 404);
+        }
+        const originChanged = !sameSettingsOrigin(existing.base_url, candidate.baseUrl);
+        let encryptedApiKey: string;
+        if (candidate.apiKey) {
+          encryptedApiKey = await sealSetting(candidate.apiKey, env.AUTH_PROOF_ENCRYPTION_KEY);
+        } else if (originChanged) {
+          return apiError("AI_SETTINGS_INCOMPLETE", "更换服务地址时请重新填写 API Key", 400);
+        } else if (existing.encrypted_api_key) {
+          encryptedApiKey = existing.encrypted_api_key;
+        } else {
+          return apiError("AI_SETTINGS_INCOMPLETE", "请先填写 API Key", 400);
+        }
+        const updated = await profilesRepo.update(profileId, {
+          name,
+          baseUrl: candidate.baseUrl,
+          model: candidate.model,
+          encryptedApiKey,
+          enabled: body.enabled ?? (existing.enabled === 1),
+          userIds,
+        });
+        return Response.json({ ok: true, data: updated });
+      } catch (error) {
+        if (error instanceof ContentModelProfileError) {
+          return apiError(error.code, error.message, error.status);
+        }
+        return apiError("VALIDATION_ERROR", "请求参数无效", 400);
       }
     }
     if (url.pathname === "/api/assignment-guidance" && request.method === "POST") {
@@ -1187,7 +1384,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
           listD1EssayOpinions(env.DB, user.id, review.id),
         ]);
         const rewritten = await new OpenAIReviewAdapter(
-          workerAiSettings(env),
+          workerAiSettings(env, user.id),
           { clientFactory: createWorkerOpenAIClient },
         ).rewriteParagraph({
           config: review.config,
@@ -1225,7 +1422,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
         if (!isLegacyEvaluationReport(review.report)) return apiError("UNSUPPORTED_REPORT_VERSION", "逐段批改报告不支持示范段落重写", 409);
         const body = await request.json() as { instruction?: unknown };
         const instruction = typeof body.instruction === "string" && body.instruction.trim() ? body.instruction.trim().slice(0, 1000) : undefined;
-        return Response.json({ ok: true, data: await new OpenAIReviewAdapter(workerAiSettings(env), { clientFactory: createWorkerOpenAIClient }).rewriteSample({ config: review.config, sampleParagraphs: review.report.sampleParagraphs, index, instruction }) });
+        return Response.json({ ok: true, data: await new OpenAIReviewAdapter(workerAiSettings(env, user.id), { clientFactory: createWorkerOpenAIClient }).rewriteSample({ config: review.config, sampleParagraphs: review.report.sampleParagraphs, index, instruction }) });
       } catch { return apiError("AI_REQUEST_FAILED", "示范段落重写失败", 502); }
     }
     if (feedbackRewriteMatch && request.method === "POST") {
@@ -1233,7 +1430,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
       try {
         const review = await new D1ReviewReader(env.DB).get(user.id, decodeURIComponent(feedbackRewriteMatch[1])) as ReviewView | null;
         if (!review?.report) return apiError("IMAGES_REQUIRED", "请先完成作文分析", 422);
-        return Response.json({ ok: true, data: await new OpenAIReviewAdapter(workerAiSettings(env), { clientFactory: createWorkerOpenAIClient }).rewriteFeedback({ config: review.config, report: review.report, section: feedbackRewriteMatch[2] as "strengths" | "improvements" }) });
+        return Response.json({ ok: true, data: await new OpenAIReviewAdapter(workerAiSettings(env, user.id), { clientFactory: createWorkerOpenAIClient }).rewriteFeedback({ config: review.config, report: review.report, section: feedbackRewriteMatch[2] as "strengths" | "improvements" }) });
       } catch { return apiError("AI_REQUEST_FAILED", "评语重新生成失败", 502); }
     }
     if (samplesRewriteMatch && request.method === "POST") {
@@ -1244,7 +1441,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
         if (!isLegacyEvaluationReport(review.report)) return apiError("UNSUPPORTED_REPORT_VERSION", "逐段批改报告不支持示范段落重写", 409);
         const body = await request.json() as { instruction?: unknown };
         const instruction = typeof body.instruction === "string" && body.instruction.trim() ? body.instruction.trim().slice(0, 1000) : undefined;
-        return Response.json({ ok: true, data: await new OpenAIReviewAdapter(workerAiSettings(env), { clientFactory: createWorkerOpenAIClient }).rewriteAllSamples({ config: review.config, sampleParagraphs: review.report.sampleParagraphs, instruction }) });
+        return Response.json({ ok: true, data: await new OpenAIReviewAdapter(workerAiSettings(env, user.id), { clientFactory: createWorkerOpenAIClient }).rewriteAllSamples({ config: review.config, sampleParagraphs: review.report.sampleParagraphs, instruction }) });
       } catch { return apiError("AI_REQUEST_FAILED", "整篇示范文重写失败", 502); }
     }
     if (url.pathname.startsWith("/api/")) {
@@ -1371,7 +1568,16 @@ const worker = {
         `).bind(claimNow, nextLease(claimNow), job.id, expectedAttempt, claimNow).run();
         if (claim.meta.changes !== 1) { message.retry({ delaySeconds: 60 }); continue; }
         console.info(JSON.stringify({ event: "analysis_started", jobId: job.id }));
-        const settings = createWorkerAiSettingsSource(env);
+        const settings = createWorkerAiSettingsSource(env, { userId: job.owner_id });
+        const contentRouteLogFields = () => {
+          const route = settings.getLastContentRoute?.();
+          if (!route) return {};
+          return {
+            contentModel: route.model,
+            contentRouteSource: route.source,
+            ...(route.profileId ? { contentProfileId: route.profileId } : {}),
+          };
+        };
         const vision = new VisionOcrAdapter(settings, { clientFactory: createWorkerOpenAIClient });
         const content = new CompositionReviewAdapter(settings, { clientFactory: createWorkerOpenAIClient });
         const ocr = new D1OcrCheckpointRepository(env.DB);
@@ -1408,6 +1614,7 @@ const worker = {
               durationMs: Date.now() - stepStarted,
               elapsedMs: Date.now() - startedAt,
               ok: true,
+              ...(step === "generate_review" ? contentRouteLogFields() : {}),
             }));
             return value;
           } catch (error) {
@@ -1419,6 +1626,7 @@ const worker = {
               elapsedMs: Date.now() - startedAt,
               ok: false,
               reason: error instanceof Error ? error.message.slice(0, 180) : "unknown",
+              ...(step === "generate_review" ? contentRouteLogFields() : {}),
             }));
             throw error;
           }
@@ -1468,7 +1676,7 @@ const worker = {
           clearInterval(heartbeatTimer);
           if (heartbeatInFlight) await heartbeatInFlight;
         }
-        console.info(JSON.stringify({ event: "analysis_completed", jobId: job.id, elapsedMs: Date.now() - startedAt }));
+        console.info(JSON.stringify({ event: "analysis_completed", jobId: job.id, elapsedMs: Date.now() - startedAt, ...contentRouteLogFields() }));
       } catch (error) {
         if (
           isTransientQueueAiFailure(error)

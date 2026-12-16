@@ -664,6 +664,16 @@ export default function AdminAccountsPage() {
                           {" · "}
                           {account.proofMode === "modern" ? "已启用零明文安全验证" : "旧版哈希（待首次登录自动升级）"}
                         </p>
+                        <p className="admin-account-model-row">
+                          <span className="admin-account-model-label">内容分析模型：</span>
+                          {account.contentModel?.mode === "profile" && account.contentModel.profileName ? (
+                            <span className="model-route-pill model-route-pill--profile">
+                              专属：{account.contentModel.profileName} ({account.contentModel.model})
+                            </span>
+                          ) : (
+                            <span className="model-route-pill">默认分析模型</span>
+                          )}
+                        </p>
                       </div>
                     </div>
 

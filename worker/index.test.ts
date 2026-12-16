@@ -2131,4 +2131,454 @@ describe("Cloudflare Worker", () => {
       sqlite.close();
     }
   });
+
+  it.each([
+    ["POST", "/api/settings/content-profiles"],
+    ["POST", "/api/settings/content-profiles/test"],
+    ["PUT", "/api/settings/content-profiles/prof-1"],
+    ["DELETE", "/api/settings/content-profiles/prof-1"],
+  ])("普通教师不能访问专属分析模型设置：%s %s", async (method, pathname) => {
+    const upstream = vi.spyOn(globalThis, "fetch");
+    const response = await worker.fetch(new Request(`https://grader.workers.dev${pathname}`, {
+      method,
+      headers: {
+        cookie: "__Host-zuowen_session=session-token",
+        ...(method === "DELETE" ? {} : { "content-type": "application/json" }),
+      },
+      ...(method === "DELETE" ? {} : {
+        body: JSON.stringify({
+          name: "测试规则",
+          baseUrl: "https://exclusive.example/v1",
+          model: "exclusive-model",
+          apiKey: "secret",
+          userIds: [],
+        }),
+      }),
+    }), workerEnv(() => new Response("asset"), authenticatedDatabase()));
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toEqual({
+      ok: false,
+      error: { code: "FORBIDDEN", message: "Administrator access required" },
+    });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("管理员可完整管理专属分析模型（增删改、连通性测试、SSRF/换域名重填 Key、跨规则迁移），且 GET /api/settings 不回显密钥", async () => {
+    const { d1Shim, migratedDatabase } = await import("../test/d1-sqlite-shim");
+    const { toBase64Url } = await import("../src/auth/password-proof");
+    const { hashSessionToken } = await import("../src/auth/password");
+
+    const encKey = toBase64Url(new Uint8Array(32).fill(5));
+    const sqlite = migratedDatabase();
+    try {
+      const db = d1Shim(sqlite);
+      const now = Date.now();
+      sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES ('admin-1', 'admin', 'x', 'admin', 0, NULL, ?, ?),
+               ('teacher01', 'teacher01', 'x', 'teacher', 0, NULL, ?, ?),
+               ('teacher02', 'teacher02', 'x', 'teacher', 0, NULL, ?, ?)
+      `).run(now, now, now, now, now, now);
+      const tokenHash = hashSessionToken("admin-session-token");
+      sqlite.prepare(`
+        INSERT INTO sessions (id, user_id, token_hash, last_seen_at, expires_at, created_at, revoked_at)
+        VALUES ('sess-admin', 'admin-1', ?, ?, ?, ?, NULL)
+      `).run(tokenHash, now, now + 3_600_000, now);
+      sqlite.prepare(`
+        INSERT INTO settings (role, base_url, model, updated_at, encrypted_api_key)
+        VALUES ('vision', 'https://vision.example/v1', 'qwen-vl', ?, NULL),
+               ('content', 'https://api.deepseek.com/v1', 'deepseek-chat', ?, NULL)
+      `).run(now, now);
+
+      const env = {
+        ASSETS: { fetch: async () => new Response("asset") },
+        DB: db,
+        AUTH_PROOF_ENCRYPTION_KEY: encKey,
+        VISION_AI_API_KEY: "v-env",
+        CONTENT_AI_API_KEY: "c-env",
+      } as never;
+      const adminHeaders = {
+        cookie: "__Host-zuowen_session=admin-session-token",
+        "content-type": "application/json",
+      };
+
+      // 1. SSRF 私网地址拦截
+      const ssrfResp = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content-profiles", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "内网探测",
+          baseUrl: "https://127.0.0.1/v1",
+          model: "probe",
+          apiKey: "secret",
+          userIds: ["teacher01"],
+        }),
+      }), env);
+      expect(ssrfResp.status).toBe(400);
+
+      // 2. 新建缺少 API Key 报错
+      const missingKeyResp = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content-profiles", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "缺少密钥",
+          baseUrl: "https://exclusive.example/v1",
+          model: "exclusive-1",
+          userIds: ["teacher01"],
+        }),
+      }), env);
+      expect(missingKeyResp.status).toBe(400);
+      await expect(missingKeyResp.json()).resolves.toMatchObject({ error: { code: "AI_SETTINGS_INCOMPLETE" } });
+
+      // 3. 正常新建规则 A 并绑定 teacher01
+      const createA = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content-profiles", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 A",
+          baseUrl: "https://a.example/v1",
+          model: "model-a",
+          apiKey: "secret-key-a",
+          enabled: true,
+          userIds: ["teacher01"],
+        }),
+      }), env);
+      expect(createA.status).toBe(201);
+      const profileA = (await createA.json() as { ok: true; data: { id: string; keyConfigured: boolean; userIds: string[] } }).data;
+      expect(profileA.keyConfigured).toBe(true);
+      expect(profileA.userIds).toEqual(["teacher01"]);
+
+      // 4. GET /api/settings 返回原有 vision/content + contentProfiles + assignableAccounts 且绝不回显密钥
+      const getSettings = await worker.fetch(new Request("https://grader.workers.dev/api/settings", {
+        headers: { cookie: "__Host-zuowen_session=admin-session-token" },
+      }), env);
+      expect(getSettings.status).toBe(200);
+      const settingsText = await getSettings.text();
+      expect(settingsText).not.toContain("secret-key-a");
+      const settingsJson = JSON.parse(settingsText) as {
+        ok: true;
+        data: {
+          vision: { model: string };
+          content: { model: string };
+          contentProfiles: Array<{ id: string; name: string; userIds: string[]; keyConfigured: boolean }>;
+          assignableAccounts: Array<{ id: string; username: string }>;
+        };
+      };
+      expect(settingsJson.data.vision.model).toBe("qwen-vl");
+      expect(settingsJson.data.content.model).toBe("deepseek-chat");
+      expect(settingsJson.data.contentProfiles).toHaveLength(1);
+      expect(settingsJson.data.contentProfiles[0]).toMatchObject({
+        id: profileA.id,
+        name: "规则 A",
+        keyConfigured: true,
+        userIds: ["teacher01"],
+      });
+      expect(settingsJson.data.assignableAccounts.map((a) => a.username)).toContain("teacher01");
+
+      // 5. 测试规则 A 连接：留空 apiKey 且 origin 未变 -> 读取已存加密密钥
+      const upstreamFetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+        choices: [{ message: { content: "OK" } }],
+      }), { headers: { "content-type": "application/json" } }));
+      const testSaved = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content-profiles/test", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          profileId: profileA.id,
+          baseUrl: "https://a.example/v1",
+          model: "model-a-2",
+        }),
+      }), env);
+      expect(testSaved.status).toBe(200);
+      expect(upstreamFetch).toHaveBeenCalledOnce();
+      expect((upstreamFetch.mock.calls[0]?.[1]?.headers as Record<string, string>)?.authorization).toBe("Bearer secret-key-a");
+
+      // 6. 测试连接时更换 origin 且未传新 apiKey -> 400 防密钥外泄
+      const testChangedOrigin = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content-profiles/test", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          profileId: profileA.id,
+          baseUrl: "https://attacker.example/v1",
+          model: "model-a",
+        }),
+      }), env);
+      expect(testChangedOrigin.status).toBe(400);
+      await expect(testChangedOrigin.json()).resolves.toMatchObject({ error: { code: "AI_SETTINGS_INCOMPLETE" } });
+      expect(upstreamFetch).toHaveBeenCalledOnce();
+      upstreamFetch.mockRestore();
+
+      // 7. PUT 更新更换 origin 未填新 apiKey -> 400
+      const putChangedOrigin = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileA.id}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 A 换域名",
+          baseUrl: "https://other-origin.example/v1",
+          model: "model-a",
+          enabled: true,
+          userIds: ["teacher01"],
+        }),
+      }), env);
+      expect(putChangedOrigin.status).toBe(400);
+      await expect(putChangedOrigin.json()).resolves.toMatchObject({ error: { code: "AI_SETTINGS_INCOMPLETE" } });
+
+      // 8. 新建规则 B 勾选 teacher01 -> 原子从规则 A 迁移至规则 B（唯一归属）
+      const createB = await worker.fetch(new Request("https://grader.workers.dev/api/settings/content-profiles", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 B",
+          baseUrl: "https://b.example/v1",
+          model: "model-b",
+          apiKey: "secret-key-b",
+          enabled: true,
+          userIds: ["teacher01", "teacher02"],
+        }),
+      }), env);
+      expect(createB.status).toBe(201);
+      const profileB = (await createB.json() as { ok: true; data: { id: string } }).data;
+      const bindingsAfterReassign = sqlite.prepare("SELECT user_id, profile_id FROM content_model_profile_users ORDER BY user_id ASC").all();
+      expect(bindingsAfterReassign).toEqual([
+        { user_id: "teacher01", profile_id: profileB.id },
+        { user_id: "teacher02", profile_id: profileB.id },
+      ]);
+
+      // 9. DELETE 删除规则 B -> 级联解除所有关联账号绑定
+      const delB = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileB.id}`, {
+        method: "DELETE",
+        headers: { cookie: "__Host-zuowen_session=admin-session-token" },
+      }), env);
+      expect(delB.status).toBe(200);
+      expect(sqlite.prepare("SELECT COUNT(*) AS count FROM content_model_profile_users").get()).toEqual({ count: 0 });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("队列按 job.owner_id 分流至专属分析模型或默认模型，且专属模型上游报错绝不静默降级至默认模型", async () => {
+    const { D1OcrCheckpointRepository } = await import("../src/cloudflare/d1-ocr-checkpoint");
+    const { sealSetting } = await import("../src/cloudflare/settings-secret");
+    const { toBase64Url } = await import("../src/auth/password-proof");
+    const { d1Shim, migratedDatabase } = await import("../test/d1-sqlite-shim");
+
+    const encKey = toBase64Url(new Uint8Array(32).fill(8));
+    const sqlite = migratedDatabase();
+    try {
+      const db = d1Shim(sqlite);
+      const now = Date.now();
+      sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES ('teacher01', 'teacher01', 'x', 'teacher', 0, NULL, ?, ?),
+               ('teacher02', 'teacher02', 'x', 'teacher', 0, NULL, ?, ?)
+      `).run(now, now, now, now);
+
+      const defaultKey = await sealSetting("deepseek-secret", encKey);
+      const exclusiveKey = await sealSetting("exclusive-secret", encKey);
+      sqlite.prepare(`
+        INSERT INTO settings (role, base_url, model, updated_at, encrypted_api_key)
+        VALUES ('content', 'https://default-deepseek.example/v1', 'deepseek-chat', ?, ?)
+      `).run(now, defaultKey);
+      sqlite.prepare(`
+        INSERT INTO content_model_profiles (id, name, base_url, model, encrypted_api_key, enabled, created_at, updated_at)
+        VALUES ('prof-exclusive', '专属大模型', 'https://exclusive-model.example/v1', 'exclusive-pro', ?, 1, ?, ?)
+      `).run(exclusiveKey, now, now);
+      sqlite.prepare(`
+        INSERT INTO content_model_profile_users (user_id, profile_id, assigned_at)
+        VALUES ('teacher01', 'prof-exclusive', ?)
+      `).run(now);
+
+      const seedReviewAndJob = async (ownerId: string, reviewId: string, jobId: string) => {
+        sqlite.prepare(`
+          INSERT INTO reviews (id, owner_id, status, analysis_run_id, student_name, class_name, config, revision, image_revision, created_at, updated_at)
+          VALUES (?, ?, 'analyzing', ?, '学生甲', '', ?, 1, 1, ?, ?)
+        `).run(reviewId, ownerId, jobId, JSON.stringify(reviewConfig), now, now);
+        sqlite.prepare(`
+          INSERT INTO analysis_jobs (id, review_id, owner_id, mode, status, attempt, available_at, progress_stage, created_at)
+          VALUES (?, ?, ?, 'content_only', 'queued', 0, ?, 'queued', ?)
+        `).run(jobId, reviewId, ownerId, now, now);
+        await new D1OcrCheckpointRepository(db).saveRecognized(ownerId, reviewId, 1, {
+          pages: [{ pageIndex: 0, text: "我鼓起勇气走上讲台。", readable: true, warnings: [], blocks: [{ text: "我鼓起勇气走上讲台。", x: 0.1, y: 0.1, width: 0.6, height: 0.1 }] }],
+          paragraphs: [{ paragraphIndex: 0, text: "我鼓起勇气走上讲台。", segments: [{ pageIndex: 0, text: "我鼓起勇气走上讲台。", x: 0.1, y: 0.1, width: 0.6, height: 0.1 }] }],
+        });
+      };
+
+      await seedReviewAndJob("teacher01", "rev-t1", "job-t1");
+      await seedReviewAndJob("teacher02", "rev-t2", "job-t2");
+      await seedReviewAndJob("teacher01", "rev-t1-fail", "job-t1-fail");
+
+      const validContentResponse = JSON.stringify({
+        report: {
+          version: 2,
+          themeFit: "fits",
+          themeReason: "紧扣主题",
+          personalizedComment: "真实自然",
+          painPoints: [],
+          commonIssues: [],
+          revisionSuggestions: [],
+          grade: "A",
+          diagnostics: {
+            authenticityAndRelevance: { finding: "真实", action: "保持" },
+            materialAndDetails: { finding: "具体", action: "补充动作" },
+            structure: { finding: "完整", action: "加强过渡" },
+            language: { finding: "通顺", action: "精炼句式" },
+          },
+          rewrittenEssay: [
+            "灯光照在讲台上，我握紧讲稿。",
+            "台下安静下来，我听见自己的心跳。",
+            "我深吸一口气，稳稳走上讲台。",
+            "掌声响起时，紧张悄然散去。",
+            "那一刻，我真正为自己鼓掌。",
+          ],
+          paragraphReviews: [{
+            paragraphId: "paragraph-1",
+            suggestions: [{ problem: "可补充神态", advice: "描写上台前后的呼吸变化", example: "我深吸一口气，稳稳走上讲台。" }],
+            revisedText: "我深吸一口气，稳稳走上讲台。",
+          }],
+          parentFeedbacks: [],
+        },
+        annotationAnchors: [],
+      });
+
+      const calledTargets: Array<{ url: string; model: string; auth: string }> = [];
+      let failExclusive = false;
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+        const headers = new Headers(init?.headers);
+        calledTargets.push({
+          url,
+          model: body.model ?? "",
+          auth: headers.get("authorization") ?? "",
+        });
+        if (failExclusive && url.includes("exclusive-model.example")) {
+          return new Response(JSON.stringify({ error: { message: "quota exceeded", code: "insufficient_quota" } }), {
+            status: 402,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: validContentResponse } }],
+        }), { headers: { "content-type": "application/json" } });
+      });
+
+      const env = { DB: db, AUTH_PROOF_ENCRYPTION_KEY: encKey } as never;
+
+      // 1. teacher01 走专属模型
+      const ack1 = vi.fn();
+      await worker.queue({ messages: [{ body: { jobId: "job-t1" }, ack: ack1, retry: vi.fn() }] } as never, env);
+      expect(ack1).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT status FROM analysis_jobs WHERE id = 'job-t1'").get()).toEqual({ status: "succeeded" });
+
+      // 2. teacher02 未绑定专属规则 -> 走全局默认模型
+      const ack2 = vi.fn();
+      await worker.queue({ messages: [{ body: { jobId: "job-t2" }, ack: ack2, retry: vi.fn() }] } as never, env);
+      expect(ack2).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT status FROM analysis_jobs WHERE id = 'job-t2'").get()).toEqual({ status: "succeeded" });
+
+      expect(calledTargets).toEqual([
+        { url: "https://exclusive-model.example/v1/chat/completions", model: "exclusive-pro", auth: "Bearer exclusive-secret" },
+        { url: "https://default-deepseek.example/v1/chat/completions", model: "deepseek-chat", auth: "Bearer deepseek-secret" },
+      ]);
+
+      // 3. teacher01 专属模型上游报错（402 欠费）-> 直接按原模型失败，绝不回退到 default-deepseek.example
+      failExclusive = true;
+      calledTargets.length = 0;
+      const ackFail = vi.fn();
+      await worker.queue({ messages: [{ body: { jobId: "job-t1-fail" }, ack: ackFail, retry: vi.fn() }] } as never, env);
+      expect(ackFail).toHaveBeenCalledOnce();
+      expect(calledTargets.every((call) => call.url.includes("exclusive-model.example"))).toBe(true);
+      expect(calledTargets.some((call) => call.url.includes("default-deepseek.example"))).toBe(false);
+      expect(sqlite.prepare("SELECT status, error_code FROM analysis_jobs WHERE id = 'job-t1-fail'").get()).toEqual({
+        status: "failed",
+        error_code: "AI_UPSTREAM_HTTP_402_insufficient_quota",
+      });
+
+      fetchSpy.mockRestore();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("单段重写路由按当前登录账号 user.id 分流到专属内容模型", async () => {
+    const { sealSetting } = await import("../src/cloudflare/settings-secret");
+    const { toBase64Url } = await import("../src/auth/password-proof");
+    const { hashSessionToken } = await import("../src/auth/password");
+    const { d1Shim, migratedDatabase } = await import("../test/d1-sqlite-shim");
+
+    const encKey = toBase64Url(new Uint8Array(32).fill(6));
+    const sqlite = migratedDatabase();
+    try {
+      const db = d1Shim(sqlite);
+      const now = Date.now();
+      sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES ('teacher01', 'teacher01', 'x', 'teacher', 0, NULL, ?, ?)
+      `).run(now, now);
+      const tokenHash = hashSessionToken("teacher01-token");
+      sqlite.prepare(`
+        INSERT INTO sessions (id, user_id, token_hash, last_seen_at, expires_at, created_at, revoked_at)
+        VALUES ('sess-t1', 'teacher01', ?, ?, ?, ?, NULL)
+      `).run(tokenHash, now, now + 3_600_000, now);
+
+      const defaultKey = await sealSetting("deepseek-secret", encKey);
+      const exclusiveKey = await sealSetting("exclusive-rewrite-secret", encKey);
+      sqlite.prepare(`
+        INSERT INTO settings (role, base_url, model, updated_at, encrypted_api_key)
+        VALUES ('content', 'https://default-deepseek.example/v1', 'deepseek-chat', ?, ?)
+      `).run(now, defaultKey);
+      sqlite.prepare(`
+        INSERT INTO content_model_profiles (id, name, base_url, model, encrypted_api_key, enabled, created_at, updated_at)
+        VALUES ('prof-rw', '重写专属', 'https://exclusive-rewrite.example/v1', 'exclusive-rw-model', ?, 1, ?, ?)
+      `).run(exclusiveKey, now, now);
+      sqlite.prepare(`
+        INSERT INTO content_model_profile_users (user_id, profile_id, assigned_at)
+        VALUES ('teacher01', 'prof-rw', ?)
+      `).run(now);
+
+      const getSpy = vi.spyOn(D1ReviewReader.prototype, "get").mockResolvedValue(paragraphReviewView as never);
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              paragraphId: "paragraph-1",
+              suggestions: [{ problem: "动作略简略", advice: "补写停顿细节", example: "我停顿半秒，稳稳走上台。" }],
+              revisedText: "我停顿半秒，稳稳走上台。",
+            }),
+          },
+        }],
+      }), { headers: { "content-type": "application/json" } }));
+
+      const response = await worker.fetch(new Request(
+        "https://grader.workers.dev/api/reviews/review-1/paragraph-reviews/paragraph-1",
+        {
+          method: "POST",
+          headers: {
+            cookie: "__Host-zuowen_session=teacher01-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            paragraphReviews: paragraphReport.paragraphReviews,
+            instruction: "补写上台前的神态",
+          }),
+        },
+      ), {
+        ASSETS: { fetch: async () => new Response("asset") },
+        DB: db,
+        AUTH_PROOF_ENCRYPTION_KEY: encKey,
+      } as never);
+
+      expect(response.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      const [calledUrl, calledInit] = fetchSpy.mock.calls[0]!;
+      expect(String(calledUrl)).toBe("https://exclusive-rewrite.example/v1/chat/completions");
+      expect(JSON.parse(String(calledInit?.body)).model).toBe("exclusive-rw-model");
+      expect(new Headers(calledInit?.headers).get("authorization")).toBe("Bearer exclusive-rewrite-secret");
+
+      getSpy.mockRestore();
+      fetchSpy.mockRestore();
+    } finally {
+      sqlite.close();
+    }
+  });
 });

@@ -402,4 +402,55 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       sqlite.close();
     }
   });
+
+  it("includes read-only contentModel info for accounts with enabled exclusive profiles vs disabled or default", async () => {
+    const sqlite = migratedDatabase();
+    try {
+      sqlite.prepare("DELETE FROM users").run();
+      const db = d1Shim(sqlite);
+      const admin = new D1AdminAccounts(db);
+
+      const insertUser = sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES (?, ?, '!proof-only', ?, 0, NULL, ?, ?)
+      `);
+      insertUser.run("admin-1", "micky", "admin", NOW_MS, NOW_MS);
+      insertUser.run("teacher-1", "teacher01", "teacher", NOW_MS, NOW_MS);
+      insertUser.run("teacher-2", "teacher02", "teacher", NOW_MS, NOW_MS);
+
+      sqlite.prepare(`
+        INSERT INTO content_model_profiles (id, name, base_url, model, encrypted_api_key, enabled, created_at, updated_at)
+        VALUES ('p-on', 'Gemini 专属', 'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-2.5-pro', 'sealed', 1, ?, ?),
+               ('p-off', '已停用专属', 'https://other.example/v1', 'other-model', 'sealed', 0, ?, ?)
+      `).run(NOW_MS, NOW_MS, NOW_MS, NOW_MS);
+      sqlite.prepare(`
+        INSERT INTO content_model_profile_users (user_id, profile_id, assigned_at)
+        VALUES ('teacher-1', 'p-on', ?),
+               ('teacher-2', 'p-off', ?)
+      `).run(NOW_MS, NOW_MS);
+
+      const overview = await admin.overview("admin-1", NOW);
+      const byId = new Map(overview.accounts.map((item) => [item.id, item]));
+      expect(byId.get("teacher-1")?.contentModel).toEqual({
+        mode: "profile",
+        profileId: "p-on",
+        profileName: "Gemini 专属",
+        model: "gemini-2.5-pro",
+      });
+      expect(byId.get("teacher-2")?.contentModel).toEqual({
+        mode: "default",
+        profileId: null,
+        profileName: null,
+        model: null,
+      });
+      expect(byId.get("admin-1")?.contentModel).toEqual({
+        mode: "default",
+        profileId: null,
+        profileName: null,
+        model: null,
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
 });
