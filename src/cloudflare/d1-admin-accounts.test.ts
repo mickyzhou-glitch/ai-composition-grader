@@ -390,6 +390,7 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       const pendingCodes = sqlite.prepare("SELECT error_code FROM analysis_jobs").all() as Array<{ error_code: string | null }>;
       expect(pendingCodes).toEqual([{ error_code: PENDING_QUEUE_DISPATCH_CODE }, { error_code: PENDING_QUEUE_DISPATCH_CODE }]);
 
+      sqlite.prepare("UPDATE analysis_jobs SET created_at = created_at - 60000").run();
       const scheduledQueue: Array<{ body: { jobId: string } }> = [];
       const dispatched = await new D1AnalysisJobs(db).dispatchPendingQueue({
         sendBatch: async (messages) => { scheduledQueue.push(...messages); },

@@ -31,7 +31,7 @@ describe("D1ImageWriter", () => {
         })),
       };
     });
-    const batch = vi.fn().mockResolvedValue([{ meta: { changes: 1 } }]);
+    const batch = vi.fn().mockResolvedValue([{ meta: { changes: 1 } }, { results: [{ id: 7, position: 0 }] }]);
     const database = { prepare, batch } as unknown as D1Database;
 
     const result = await new D1ImageWriter(database).replace("owner-1", "review-1", 2, [{

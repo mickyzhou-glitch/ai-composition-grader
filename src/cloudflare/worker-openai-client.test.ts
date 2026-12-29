@@ -3,6 +3,32 @@ import { describe, expect, it, vi } from "vitest";
 import { createWorkerOpenAIClient } from "./worker-openai-client";
 
 describe("createWorkerOpenAIClient", () => {
+  it("HTTP 重试共用一次超时，下一次调用只取剩余任务预算", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const fetchMock = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+      now.mockReturnValue(180_000);
+      return new Response("", { status: 503, headers: { "retry-after": "0" } });
+    }).mockImplementation(async () => Response.json({ choices: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = createWorkerOpenAIClient({
+        apiKey: "test", baseURL: "https://gateway.test/v1", timeout: 180_000, deadlineMs: 182_000, maxRetries: 1,
+      });
+      await client.chat.completions.create({});
+      expect(fetchMock.mock.calls[0][1]?.signal).toBe(fetchMock.mock.calls[1][1]?.signal);
+      await client.chat.completions.create({});
+      expect(timeout.mock.calls).toEqual([[180_000], [2_000]]);
+      now.mockReturnValue(182_000);
+      await expect(client.chat.completions.create({})).rejects.toMatchObject({ name: "TimeoutError" });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      timeout.mockRestore();
+      now.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("只发送 OpenAI 兼容网关所需的认证与 JSON 请求头", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
       choices: [{ message: { content: "{}" } }],

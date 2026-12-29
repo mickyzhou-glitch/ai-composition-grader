@@ -1,6 +1,6 @@
 import { isLegacyEvaluationReport } from "@/src/domain/contracts";
 
-import { apiFetch } from "./api";
+import { ApiError, apiFetch } from "./api";
 import type { ReviewView } from "./types";
 
 export type ExportFormat = "pdf" | "docx";
@@ -125,6 +125,30 @@ function assertExpectedRevision(
   }
 }
 
+async function downloadAndMark(blob: Blob, filename: string, reviews: ReviewView[]) {
+  const { triggerFileDownload, markReviewExported } = await loadPdfDownloadModule();
+  triggerFileDownload(blob, filename);
+  const outcomes = await mapWithConcurrency(reviews, EXPORT_CONCURRENCY, async ({ id, revision, studentName }) => {
+    try {
+      await markReviewExported(id, revision);
+      return null;
+    } catch (error) {
+      return {
+        conflict: error instanceof ApiError && error.status === 409,
+        label: studentName ? `${studentName}（${id}）` : id,
+      };
+    }
+  });
+  const conflicts = outcomes.flatMap((item) => item?.conflict ? [item.label] : []);
+  const unconfirmed = outcomes.filter((item) => item && !item.conflict).length;
+  const warning = unconfirmed ? `${unconfirmed} 篇的导出状态未确认，请刷新查看。` : "";
+  if (conflicts.length) {
+    const message = `已下载的是旧版，以下 ${conflicts.length} 篇作文已更新，请重新导出。`;
+    throw new Error([message, conflicts.join("、"), warning].filter(Boolean).join("\n"));
+  }
+  if (warning) throw new Error(`文件已下载。${warning}`);
+}
+
 export async function downloadReview(
   reviewId: string,
   format: ExportFormat,
@@ -136,9 +160,7 @@ export async function downloadReview(
     await assertReviewsExportable([review]);
     const filename = reviewFilename(review, format);
     const blob = await createExportFile(review, format);
-    const { triggerFileDownload, markReviewExported } = await loadPdfDownloadModule();
-    triggerFileDownload(blob, filename);
-    await markReviewExported(reviewId);
+    await downloadAndMark(blob, filename, [review]);
     return filename;
   });
 }
@@ -175,18 +197,7 @@ export async function downloadReviewArchive(
     }
     const filename = archiveFilename(format);
     const blob = await archive.generateAsync({ type: "blob", compression: "STORE" });
-    const { triggerFileDownload, markReviewExported } = await loadPdfDownloadModule();
-    triggerFileDownload(blob, filename);
-    const markOutcomes = await mapWithConcurrency(
-      reviewIds,
-      EXPORT_CONCURRENCY,
-      (reviewId) => markReviewExported(reviewId).then(
-        () => ({ ok: true as const }),
-        (error: unknown) => ({ ok: false as const, error }),
-      ),
-    );
-    const firstMarkError = markOutcomes.find((outcome) => !outcome.ok);
-    if (firstMarkError && !firstMarkError.ok) throw firstMarkError.error;
+    await downloadAndMark(blob, filename, reviews);
     return filename;
   });
 }

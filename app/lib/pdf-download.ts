@@ -93,10 +93,6 @@ function reviewPdfTitle(review: ReviewView) {
   return exportDocumentTitle(review);
 }
 
-function reviewPdfFilename(review: ReviewView) {
-  return `${reviewPdfTitle(review)}.pdf`;
-}
-
 function graphemes(value: string): string[] {
   return Array.from(graphemeSegmenter.segment(value), ({ segment }) => segment);
 }
@@ -708,46 +704,22 @@ export function triggerFileDownload(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-async function fetchReview(reviewId: string) {
-  return apiFetch<ReviewView>(`/api/reviews/${encodeURIComponent(reviewId)}`);
-}
-
-async function assertReviewsExportable(reviews: ReviewView[]) {
-  if (reviews.some(({ teacherReviewedAt }) => teacherReviewedAt === null)) {
-    throw new Error("作文必须经过老师审核后才能导出");
-  }
-  await apiFetch<{ exportable: true }>("/api/reviews/export-check", {
+export async function markReviewExported(reviewId: string, expectedRevision?: number) {
+  return apiFetch<unknown>(`/api/reviews/${encodeURIComponent(reviewId)}/exported`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ reviews: reviews.map(({ id, revision }) => ({ id, revision })) }),
+    ...(expectedRevision === undefined ? {} : {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expectedRevision }),
+    }),
   });
 }
 
-export async function markReviewExported(reviewId: string) {
-  return apiFetch<unknown>(`/api/reviews/${encodeURIComponent(reviewId)}/exported`, { method: "POST" });
-}
-
 export async function downloadReviewPdf(reviewId: string): Promise<string> {
-  const review = await fetchReview(reviewId);
-  await assertReviewsExportable([review]);
-  const filename = reviewPdfFilename(review);
-  triggerFileDownload(await createReviewPdf(review), filename);
-  await markReviewExported(reviewId);
-  return filename;
+  const { downloadReview } = await import("./review-export");
+  return downloadReview(reviewId, "pdf");
 }
 
 export async function downloadReviewPdfArchive(reviewIds: string[]): Promise<string> {
-  if (reviewIds.length === 0) throw new Error("请先选择批改记录");
-  if (reviewIds.length === 1) return downloadReviewPdf(reviewIds[0]);
-  const reviews = await Promise.all(reviewIds.map(fetchReview));
-  await assertReviewsExportable(reviews);
-  const { default: JSZip } = await import("jszip");
-  const archive = new JSZip();
-  for (const review of reviews) {
-    archive.file(reviewPdfFilename(review), await createReviewPdf(review));
-  }
-  const filename = "作文批改批量导出-PDF.zip";
-  triggerFileDownload(await archive.generateAsync({ type: "blob", compression: "DEFLATE" }), filename);
-  await Promise.all(reviewIds.map((reviewId) => markReviewExported(reviewId)));
-  return filename;
+  const { downloadReviewArchive } = await import("./review-export");
+  return downloadReviewArchive(reviewIds, "pdf");
 }

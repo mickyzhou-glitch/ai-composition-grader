@@ -39,6 +39,7 @@ export interface OpenAIClientOptions {
   apiKey: string;
   baseURL: string;
   timeout: number;
+  deadlineMs?: number;
   maxRetries: number;
   dangerouslyAllowBrowser?: boolean;
 }

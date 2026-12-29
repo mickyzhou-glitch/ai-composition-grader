@@ -1,3 +1,4 @@
+import { PENDING_QUEUE_DISPATCH_CODE } from "./d1-analysis-jobs";
 import { composeReviewGuidance } from "../grading-opinions/review-guidance";
 import {
   listD1EssayOpinions,
@@ -341,6 +342,30 @@ export class D1Reanalysis {
     };
   }
 
+  private async commitEnqueue(
+    statements: D1ReanalysisStatement[],
+    ownerId: string,
+    reviewId: string,
+    jobId: string,
+    review?: D1ReanalysisError["review"],
+  ): Promise<boolean> {
+    try {
+      const outcomes = await this.database.batch(statements);
+      if (outcomes[0]?.meta && outcomes[1]?.meta) {
+        return changes(outcomes[0]) === 1 && changes(outcomes[1]) === 1;
+      }
+      throw new Error("INCOMPLETE_BATCH_RESPONSE");
+    } catch (error) {
+      if (isActiveJobConflict(error)) throw new D1ReanalysisError("ANALYSIS_ACTIVE", review);
+      // Only a lost response needs a second read. Never dispatch a competing job.
+      const row = await this.database.prepare(`
+        SELECT id FROM analysis_jobs WHERE id = ? AND owner_id = ? AND review_id = ? AND status = 'queued'
+      `).bind(jobId, ownerId, reviewId).first<{ id: string }>();
+      if (row?.id === jobId) return true;
+      throw error;
+    }
+  }
+
   async requestRevision(
     ownerId: string,
     reviewId: string,
@@ -374,14 +399,7 @@ export class D1Reanalysis {
     if (essaySuggestion) {
       statements.push(this.opinionStatement(ownerId, reviewId, row!, essaySuggestion, "essay", jobId, now));
     }
-    let outcomes: D1Outcome[];
-    try {
-      outcomes = await this.database.batch(statements) as D1Outcome[];
-    } catch (error) {
-      if (isActiveJobConflict(error)) throw new D1ReanalysisError("ANALYSIS_ACTIVE");
-      throw error;
-    }
-    if (changes(outcomes[0]) !== 1 || changes(outcomes[1]) !== 1) {
+    if (!await this.commitEnqueue(statements, ownerId, reviewId, jobId)) {
       await this.assertRequestable(await this.readReview(ownerId, reviewId), input.expectedRevision);
       throw new D1ReanalysisError("REVISION_CONFLICT");
     }
@@ -500,14 +518,7 @@ export class D1Reanalysis {
       mode,
       teacherGuidance,
     );
-    let outcomes: D1Outcome[];
-    try {
-      outcomes = await this.database.batch(statements) as D1Outcome[];
-    } catch (error) {
-      if (isActiveJobConflict(error)) throw new D1ReanalysisError("ANALYSIS_ACTIVE", review);
-      throw error;
-    }
-    if (changes(outcomes[0]) !== 1 || changes(outcomes[1]) !== 1) {
+    if (!await this.commitEnqueue(statements, ownerId, item.reviewId, jobId, review)) {
       await this.resolveCommitConflict(ownerId, item, applyFramework);
     }
     return { reviewId: item.reviewId, jobId, revision: row!.revision + 1 };
@@ -605,7 +616,7 @@ export class D1Reanalysis {
           progress_stage, error_code, message, teacher_guidance, created_at, started_at, finished_at
         )
         SELECT ?, reviews.id, reviews.owner_id, ?, 'queued', 0, ?, NULL,
-          'queued', NULL, NULL, ?, ?, NULL, NULL
+          'queued', '${PENDING_QUEUE_DISPATCH_CODE}', NULL, ?, ?, NULL, NULL
         FROM reviews
         WHERE reviews.id = ? AND reviews.owner_id = ? AND reviews.analysis_run_id = ?
       `).bind(jobId, mode, now, teacherGuidance, now, reviewId, ownerId, jobId),
@@ -677,7 +688,7 @@ export class D1Reanalysis {
           progress_stage, error_code, message, teacher_guidance, created_at, started_at, finished_at
         )
         SELECT ?, reviews.id, reviews.owner_id, ?, 'queued', 0, ?, NULL,
-          'queued', NULL, NULL, ?, ?, NULL, NULL
+          'queued', '${PENDING_QUEUE_DISPATCH_CODE}', NULL, ?, ?, NULL, NULL
         FROM reviews
         WHERE reviews.id = ? AND reviews.owner_id = ? AND reviews.analysis_run_id = ?
       `).bind(jobId, mode, now, teacherGuidance, now, item.reviewId, ownerId, jobId),

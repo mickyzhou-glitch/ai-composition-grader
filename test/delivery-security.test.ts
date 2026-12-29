@@ -437,7 +437,7 @@ describe("最终交付的本机安全默认值", () => {
     } as never);
     const errorBody = await response.json();
 
-    expect(response.status).toBe(503);
+    expect(response.status).toBe(202);
     expectNoRecursiveLeak([...properties, errorBody], [
       "API_KEY_SECRET", "MODEL_SECRET", "TEACHER_ACCOUNT_SECRET", "/Users/teacher/private",
     ]);

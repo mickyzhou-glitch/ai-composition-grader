@@ -8,10 +8,8 @@ import { ocrCheckpointSchema, type OcrCheckpoint } from "../ocr/contracts";
 import { enqueueReportStateSql } from "./review-summary-state";
 import type { AnalysisJobMode } from "./cloud-analysis-pipeline";
 
-// Queue consumers stop at 15 minutes of wall time. xAI content calls may use
-// that whole window; leave one extra minute so a response that arrives just
-// before the platform stops the consumer can still be saved, and so the
-// scheduled recovery does not fail a run that is still executing.
+// Allow recovery one extra minute beyond the 15-minute consumer limit.
+// The consumer has a separate, shorter deadline for upstream calls.
 export const MAX_CLOUD_ANALYSIS_RUN_MS = 16 * 60_000;
 /** Per-stage lease renewed on stage transitions and periodic heartbeats so crashed isolates recover faster than 16 minutes without killing long content runs. */
 export const STAGE_LEASE_MS = 8 * 60_000;
@@ -122,10 +120,8 @@ export class D1AnalysisJobs {
     ownerId: string,
     reviewId: string,
     input?: unknown,
-    internalOptions?: { pendingQueueDispatch?: boolean },
   ): Promise<{ job: unknown; newlyQueued: boolean }> {
     const options = normalizeEnqueueInput(input);
-    const initialErrorCode = internalOptions?.pendingQueueDispatch ? PENDING_QUEUE_DISPATCH_CODE : null;
     const guidance = options.teacherGuidance;
     const mode = options.mode;
     const existing = await this.active(ownerId, reviewId);
@@ -200,13 +196,13 @@ export class D1AnalysisJobs {
               AND revision = ? AND analysis_run_id = ? AND status = 'analyzing'
           )
         `).bind(
-          id, reviewId, ownerId, mode, now, initialErrorCode, storedGuidance, now,
+          id, reviewId, ownerId, mode, now, PENDING_QUEUE_DISPATCH_CODE, storedGuidance, now,
           reviewId, ownerId, review.revision, id,
         ),
       ]);
     } catch (error) {
       const raced = await this.active(ownerId, reviewId);
-      if (raced) return { job: raced, newlyQueued: false };
+      if (raced) return { job: raced, newlyQueued: raced.id === id && raced.status === "queued" };
       throw error;
     }
     if (
@@ -221,6 +217,7 @@ export class D1AnalysisJobs {
           UPDATE reviews SET status = ?, analysis_run_id = NULL, report_ocr_revision = ?,
             teacher_reviewed_at = ?, export_ready_version = ?, export_blocked_reason = ?, summary_state_key = ?, updated_at = ?
           WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND revision = ?
+            AND NOT EXISTS (SELECT 1 FROM analysis_jobs WHERE id = reviews.analysis_run_id)
         `).bind(
           review.status,
           review.report_ocr_revision,
@@ -236,14 +233,17 @@ export class D1AnalysisJobs {
         ).run();
       }
       const raced = await this.active(ownerId, reviewId);
-      if (raced) return { job: raced, newlyQueued: false };
+      if (raced) return { job: raced, newlyQueued: raced.id === id && raced.status === "queued" };
       throw new D1AnalysisEnqueueConflictError();
     }
-    const job = await this.byId(ownerId, id);
+    const job = view({
+      id, review_id: reviewId, mode, status: "queued", progress_stage: "queued",
+      error_code: PENDING_QUEUE_DISPATCH_CODE, created_at: now, finished_at: null,
+    });
     return { job, newlyQueued: true };
   }
 
-  private async active(ownerId: string, reviewId: string): Promise<unknown | null> {
+  private async active(ownerId: string, reviewId: string): Promise<ReturnType<typeof view> | null> {
     const query = this.database.prepare(`
       SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, available_at, started_at, lease_expires_at, finished_at
       FROM analysis_jobs
@@ -271,15 +271,15 @@ export class D1AnalysisJobs {
     return row ? view(row) : null;
   }
 
-  async markPendingQueueDispatch(jobIds: readonly string[]): Promise<void> {
-    if (jobIds.length === 0) return;
-    await this.database.batch(
-      jobIds.map((id) =>
-        this.database.prepare(
-          "UPDATE analysis_jobs SET error_code = ? WHERE id = ? AND status = 'queued'",
-        ).bind(PENDING_QUEUE_DISPATCH_CODE, id),
-      ),
-    );
+  // Leave the durable marker in place through the send. If clearing it fails,
+  // redelivery is safe because only one consumer can claim a queued attempt.
+  async dispatchQueued(ids: readonly string[], send: () => Promise<unknown>): Promise<void> {
+    if (!ids.length) return;
+    await send();
+    await this.database.batch(ids.map((id) => this.database.prepare(`
+      UPDATE analysis_jobs SET error_code = NULL
+      WHERE id = ? AND status = 'queued' AND error_code = ?
+    `).bind(id, PENDING_QUEUE_DISPATCH_CODE)));
   }
 
   async dispatchPendingQueue(
@@ -288,43 +288,15 @@ export class D1AnalysisJobs {
   ): Promise<number> {
     const { results = [] } = await this.database.prepare(`
       SELECT id FROM analysis_jobs
-      WHERE status = 'queued' AND error_code = ?
+      WHERE status = 'queued' AND error_code = ? AND created_at <= ?
       ORDER BY created_at ASC, id ASC
       LIMIT ?
-    `).bind(PENDING_QUEUE_DISPATCH_CODE, limit).all<{ id: string }>();
-    if (results.length === 0) return 0;
-
-    const outcomes = await this.database.batch(
-      results.map(({ id }) =>
-        this.database.prepare(`
-          UPDATE analysis_jobs SET error_code = NULL
-          WHERE id = ? AND status = 'queued' AND error_code = ?
-        `).bind(id, PENDING_QUEUE_DISPATCH_CODE),
-      ),
-    );
-    const claimedIds = results
-      .filter((_, index) => (outcomes[index]?.meta.changes ?? 0) === 1)
-      .map(({ id }) => id);
-    if (claimedIds.length === 0) return 0;
-
-    let sent = 0;
-    for (let offset = 0; offset < claimedIds.length; offset += QUEUE_SEND_BATCH_MAX) {
-      const chunk = claimedIds.slice(offset, offset + QUEUE_SEND_BATCH_MAX);
-      try {
-        await queue.sendBatch(chunk.map((jobId) => ({ body: { jobId } })));
-        sent += chunk.length;
-      } catch (error) {
-        await this.markPendingQueueDispatch(claimedIds.slice(offset));
-        throw error;
-      }
+    `).bind(PENDING_QUEUE_DISPATCH_CODE, Date.now() - 60_000, limit).all<{ id: string }>();
+    for (let offset = 0; offset < results.length; offset += QUEUE_SEND_BATCH_MAX) {
+      const chunk = results.slice(offset, offset + QUEUE_SEND_BATCH_MAX).map(({ id }) => id);
+      await this.dispatchQueued(chunk, () => queue.sendBatch(chunk.map((jobId) => ({ body: { jobId } }))));
     }
-    return sent;
-  }
-
-  private async byId(ownerId: string, id: string): Promise<unknown> {
-    const row = await this.database.prepare(`SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, finished_at FROM analysis_jobs WHERE id = ? AND owner_id = ?`).bind(id, ownerId).first<JobRow>();
-    if (!row) throw new Error("JOB_NOT_FOUND");
-    return view(row);
+    return results.length;
   }
 }
 
@@ -349,10 +321,12 @@ function isExpired(row: JobRow): boolean {
   return false;
 }
 
+export class InvalidAnalysisInputError extends TypeError {}
+
 function normalizeEnqueueInput(input: unknown): { mode: AnalysisJobMode; teacherGuidance: string | null } {
   const object = typeof input === "object" && input !== null ? input as Record<string, unknown> : null;
   const mode = object?.mode === undefined ? "full" : object.mode;
-  if (mode !== "full" && mode !== "content_only") throw new TypeError("Invalid analysis mode");
+  if (mode !== "full" && mode !== "content_only") throw new InvalidAnalysisInputError("Invalid analysis mode");
   const rawGuidance = object ? object.teacherGuidance : input;
   if (rawGuidance === undefined || rawGuidance === null || rawGuidance === "") {
     return { mode, teacherGuidance: null };
@@ -361,7 +335,7 @@ function normalizeEnqueueInput(input: unknown): { mode: AnalysisJobMode; teacher
     typeof rawGuidance !== "string"
     || rawGuidance.trim().length > MAX_ANALYSIS_TEACHER_GUIDANCE_CHARS
   ) {
-    throw new TypeError(
+    throw new InvalidAnalysisInputError(
       `teacherGuidance must be at most ${MAX_ANALYSIS_TEACHER_GUIDANCE_CHARS} characters`,
     );
   }

@@ -13,7 +13,7 @@ import { BatchReanalysisDialog } from "../components/BatchReanalysisDialog";
 import { ErrorBanner } from "../components/ErrorBanner";
 import { ExportMenu } from "../components/ExportMenu";
 import { StatusBadge } from "../components/StatusBadge";
-import { apiFetch, errorMessage } from "../lib/api";
+import { ApiError, apiFetch, errorMessage } from "../lib/api";
 import { downloadLegacyCachedPdf, downloadReview, downloadReviewArchive, type ExportFormat } from "../lib/review-export";
 import { chunkItems } from "../lib/failed-regrade";
 import {
@@ -764,6 +764,7 @@ export default function Home() {
     setActionError("");
     for (const chunk of chunkItems(ids)) {
       let pending: string[] = [];
+      let submittedIds: string[] = [];
       try {
         const preview = await apiFetch<BatchReanalysisPreview>("/api/reviews/batch-reanalysis/preview", {
           signal: regradeController.signal,
@@ -789,24 +790,30 @@ export default function Home() {
               })),
             }),
           });
-          submitted += result.submitted.length;
+          submittedIds = result.submitted.map(({ reviewId }) => reviewId);
           skipped.push(...result.skipped);
-          const submittedIds = new Set(result.submitted.map(({ reviewId }) => reviewId));
-          setSelectedReviewIds((current) => {
-            const next = new Set(current);
-            submittedIds.forEach((reviewId) => next.delete(reviewId));
-            selectedReviewIdsRef.current = next;
-            return next;
-          });
         }
       } catch (caught) {
         if (regradeController.signal.aborted) return;
         if (!pending.length) setActionError(`有作文预览失败，未提交，请重试。${errorMessage(caught)}`);
+        const details = caught instanceof ApiError ? caught.details as { submittedIds?: unknown } | undefined : undefined;
+        const accepted = new Set(Array.isArray(details?.submittedIds) ? details.submittedIds : []);
+        submittedIds = pending.filter((id) => accepted.has(id));
         for (const reviewId of pending) {
+          if (accepted.has(reviewId)) continue;
           failures.push({ reviewId, studentName: names.get(reviewId) ?? "未填写", summary: errorMessage(caught) });
         }
       }
       if (regradeController.signal.aborted) return;
+      submitted += submittedIds.length;
+      if (submittedIds.length) {
+        setSelectedReviewIds((current) => {
+          const next = new Set(current);
+          submittedIds.forEach((reviewId) => next.delete(reviewId));
+          selectedReviewIdsRef.current = next;
+          return next;
+        });
+      }
       completed += chunk.length;
       setFailedRegrade({
         running: completed < ids.length, completed, total: ids.length, submitted,

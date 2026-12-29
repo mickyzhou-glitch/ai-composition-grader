@@ -22,7 +22,7 @@ function authenticatedDatabase() {
     prepare: vi.fn((sql: string) => {
       const statement = {
         bind() { return statement; },
-        first: vi.fn(async () => sql.includes("FROM sessions INNER JOIN users") ? {
+        first: vi.fn(async () => sql.includes("AS unreferenced") ? { unreferenced: 1 } : sql.includes("FROM sessions INNER JOIN users") ? {
           id: "teacher-1",
           username: "teacher",
           role: "teacher",
@@ -283,7 +283,17 @@ describe("Cloudflare Worker", () => {
     enqueue.mockRestore();
   });
 
-  it("analyze 路由把未知异常收敛为固定 VALIDATION_ERROR", async () => {
+  it("analyze 路由拒绝错误的模式和无效 JSON", async () => {
+    for (const body of ['{"mode":"bad"}', '{']) {
+      const response = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/analyze", {
+        method: "POST", headers: { cookie: "__Host-zuowen_session=session-token", "content-type": "application/json" }, body,
+      }), workerEnv(() => new Response("asset"), authenticatedDatabase()) as never);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+    }
+  });
+
+  it("analyze 路由把未知异常收敛为固定 INTERNAL_ERROR", async () => {
     const enqueue = vi.spyOn(D1AnalysisJobs.prototype, "enqueue")
       .mockRejectedValue(new Error("SECRET_INTERNAL_DATABASE_MESSAGE"));
     const response = await worker.fetch(new Request(
@@ -302,8 +312,8 @@ describe("Cloudflare Worker", () => {
     ) as never);
     const body = await response.text();
 
-    expect(response.status).toBe(400);
-    expect(body).toContain("VALIDATION_ERROR");
+    expect(response.status).toBe(500);
+    expect(body).toContain("INTERNAL_ERROR");
     expect(body).not.toContain("SECRET_INTERNAL_DATABASE_MESSAGE");
     enqueue.mockRestore();
   });
@@ -1392,7 +1402,7 @@ describe("Cloudflare Worker", () => {
     commitBatch.mockRestore();
   });
 
-  it("Queue send 失败执行补偿并返回 503，不泄露 Queue 错误", async () => {
+  it("Queue send 失败保留待派发任务并返回 202，不泄露 Queue 错误", async () => {
     const database = authenticatedDatabase();
     const jobs = queue();
     jobs.send.mockRejectedValue(new Error("queue internals"));
@@ -1414,15 +1424,15 @@ describe("Cloudflare Worker", () => {
     }), Object.assign(workerEnv(() => new Response("asset"), database), { ANALYSIS_QUEUE: jobs }) as never);
     const body = await response.text();
 
-    expect(response.status).toBe(503);
+    expect(response.status).toBe(202);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(body).not.toContain("queue internals");
-    expect(markDispatchFailed).toHaveBeenCalledWith("teacher-1", ["job-1"]);
+    expect(markDispatchFailed).not.toHaveBeenCalled();
     requestRevision.mockRestore();
     markDispatchFailed.mockRestore();
   });
 
-  it("Queue sendBatch 失败补偿整批 submitted job 并返回 503", async () => {
+  it("Queue sendBatch 失败保留整批待派发任务", async () => {
     const database = authenticatedDatabase();
     const jobs = queue();
     jobs.sendBatch.mockRejectedValue(new Error("batch queue internals"));
@@ -1446,8 +1456,8 @@ describe("Cloudflare Worker", () => {
       }] }),
     }), Object.assign(workerEnv(() => new Response("asset"), database), { ANALYSIS_QUEUE: jobs }) as never);
 
-    expect(response.status).toBe(503);
-    expect(markDispatchFailed).toHaveBeenCalledWith("teacher-1", ["job-1", "job-3"]);
+    expect(response.status).toBe(200);
+    expect(markDispatchFailed).not.toHaveBeenCalled();
     expect(jobs.sendBatch).toHaveBeenCalledWith([
       { body: { jobId: "job-1" } },
       { body: { jobId: "job-3" } },
@@ -1456,7 +1466,7 @@ describe("Cloudflare Worker", () => {
     markDispatchFailed.mockRestore();
   });
 
-  it("批量未知错误补偿此前已提交 job，返回 500 no-store 且不投递 Queue", async () => {
+  it("批量未知错误保留此前已提交 job，返回 500 no-store 且不投递 Queue", async () => {
     const database = authenticatedDatabase();
     const jobs = queue();
     const commitBatch = vi.spyOn(D1Reanalysis.prototype, "commitBatch").mockRejectedValue(
@@ -1479,43 +1489,14 @@ describe("Cloudflare Worker", () => {
     expect(response.status).toBe(500);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(body).not.toContain("D1 raw internal details");
-    expect(markDispatchFailed).toHaveBeenCalledWith("teacher-1", ["job-1"]);
+    expect(JSON.parse(body)).toMatchObject({ error: { details: { submittedIds: ["review-1"] } } });
+    expect(markDispatchFailed).not.toHaveBeenCalled();
     expect(jobs.sendBatch).not.toHaveBeenCalled();
     commitBatch.mockRestore();
     markDispatchFailed.mockRestore();
   });
 
-  it("批量未知错误的补偿失败仍返回安全 500", async () => {
-    const database = authenticatedDatabase();
-    const jobs = queue();
-    const commitBatch = vi.spyOn(D1Reanalysis.prototype, "commitBatch").mockRejectedValue(
-      new D1ReanalysisBatchError([{ reviewId: "review-1", jobId: "job-1", revision: 4 }]),
-    );
-    const markDispatchFailed = vi.spyOn(D1Reanalysis.prototype, "markDispatchFailed").mockRejectedValue(
-      new Error("compensation D1 raw details"),
-    );
-    const response = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/batch-reanalysis", {
-      method: "POST",
-      headers: {
-        cookie: "__Host-zuowen_session=session-token",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ items: [
-        { reviewId: "review-1", expectedRevision: 3, assignmentId: "assignment-1", expectedAssignmentUpdatedAt: new Date(1_700_000_000_000).toISOString() },
-      ] }),
-    }), Object.assign(workerEnv(() => new Response("asset"), database), { ANALYSIS_QUEUE: jobs }) as never);
-    const body = await response.text();
-
-    expect(response.status).toBe(500);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(body).not.toContain("compensation D1 raw details");
-    expect(markDispatchFailed).toHaveBeenCalledWith("teacher-1", ["job-1"]);
-    expect(jobs.sendBatch).not.toHaveBeenCalled();
-    commitBatch.mockRestore();
-    markDispatchFailed.mockRestore();
-  });
-
-  it("单篇 analyze 投递 Queue 失败时补偿释放任务并返回 503", async () => {
+  it("单篇 analyze 投递 Queue 失败时保留任务并返回 202", async () => {
     const database = authenticatedDatabase();
     const jobs = { send: vi.fn().mockRejectedValue(new Error("queue down")), sendBatch: vi.fn() };
     const enqueue = vi.spyOn(D1AnalysisJobs.prototype, "enqueue").mockResolvedValue({
@@ -1532,12 +1513,12 @@ describe("Cloudflare Worker", () => {
       body: JSON.stringify({}),
     }), Object.assign(workerEnv(() => new Response("asset"), database), { ANALYSIS_QUEUE: jobs }) as never);
 
-    expect(response.status).toBe(503);
+    expect(response.status).toBe(202);
     expect(await response.json()).toMatchObject({
-      ok: false,
-      error: { code: "QUEUE_DISPATCH_FAILED" },
+      ok: true,
+      data: { id: "job-single-1", status: "queued" },
     });
-    expect(markDispatchFailed).toHaveBeenCalledWith("teacher-1", ["job-single-1"]);
+    expect(markDispatchFailed).not.toHaveBeenCalled();
     enqueue.mockRestore();
     markDispatchFailed.mockRestore();
   });

@@ -539,8 +539,8 @@ describe("历史首页", () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/analyze/status"))).toBe(false);
   });
 
-  it("部分批次提交报错，仅重试请求失败的匹配项，跳过项和已入队项不受影响", async () => {
-    const failed = Array.from({ length: BATCH_REANALYSIS_LIMIT + 2 }, (_, i) => ({
+  it.each([0, 1])("部分批次提交报错，仅重试请求失败的匹配项，跳过项和已入队项不受影响（报错批次已提交 %i 篇）", async (accepted) => {
+    const failed = Array.from({ length: BATCH_REANALYSIS_LIMIT + 2 + accepted }, (_, i) => ({
       ...review, id: `fail-${i}`, status: "failed", report: null, studentName: `测试${i}`,
     }));
     const commits: string[][] = [];
@@ -558,7 +558,10 @@ describe("历史首页", () => {
       if (url.endsWith("/batch-reanalysis")) {
         const { items } = JSON.parse(String(init?.body)) as { items: Array<{ reviewId: string }> };
         commits.push(items.map(({ reviewId }) => reviewId));
-        if (commits.length === 2) return json({ message: "提交请求出错" }, false);
+        if (commits.length === 2) return json({
+          message: "提交请求出错",
+          ...(accepted ? { details: { submittedIds: [items[1].reviewId] } } : {}),
+        }, false);
         return json({ submitted: items.map(({ reviewId }) => ({ reviewId, jobId: `job-${reviewId}` })), skipped: [] });
       }
       throw new Error(`Unexpected request: ${url}`);
@@ -566,7 +569,7 @@ describe("历史首页", () => {
     const user = userEvent.setup();
     render(<Home />);
     await user.click(await screen.findByRole("button", { name: `一键重新批改失败作文（${failed.length}）` }));
-    expect(await screen.findByText(`已提交 ${BATCH_REANALYSIS_LIMIT} 篇，后台处理中，跳过 1 篇，提交失败 1 篇`)).toBeVisible();
+    expect(await screen.findByText(`已提交 ${BATCH_REANALYSIS_LIMIT + accepted} 篇，后台处理中，跳过 1 篇，提交失败 1 篇`)).toBeVisible();
     expect(screen.getByText(`测试${BATCH_REANALYSIS_LIMIT}：提交请求出错`)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "重试提交失败的作文" }));
     expect(await screen.findByText("已提交 1 篇，后台处理中")).toBeVisible();

@@ -816,7 +816,6 @@ export class D1AdminAccounts {
           target.id,
           row.id,
           { mode, ...(roundGuidance ? { teacherGuidance: roundGuidance } : {}) },
-          { pendingQueueDispatch: !input.queue },
         );
         if (result.newlyQueued && result.job) {
           jobIds.push((result.job as { id: string }).id);
@@ -828,15 +827,15 @@ export class D1AdminAccounts {
       }
     }
 
-    if (input.queue && jobIds.length > 0) {
+    const queue = input.queue;
+    if (queue && jobIds.length > 0) {
       try {
         for (let offset = 0; offset < jobIds.length; offset += QUEUE_SEND_BATCH_MAX) {
           const chunk = jobIds.slice(offset, offset + QUEUE_SEND_BATCH_MAX);
-          await input.queue.sendBatch(chunk.map((jobId) => ({ body: { jobId } })));
+          await jobs.dispatchQueued(chunk, () => queue.sendBatch(chunk.map((jobId) => ({ body: { jobId } }))));
         }
       } catch {
         // Fallback to 1-minute scheduled cron queue dispatch if immediate sendBatch fails.
-        await jobs.markPendingQueueDispatch(jobIds);
       }
     }
 

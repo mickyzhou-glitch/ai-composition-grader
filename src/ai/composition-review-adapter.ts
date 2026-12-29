@@ -63,7 +63,11 @@ const resultSchema = z.object({
   annotationAnchors: z.array(paragraphAnnotationAnchorSchema).default([]),
 });
 
+// 一次可选调用至少留一分钟，返修还要再留一轮复核时间。落库缓冲已由消费者预扣。
+const MIN_AUDIT_MS = 60_000;
+
 export interface AnalyzeOcrTextInput {
+  deadlineMs?: number;
   config: AssignmentConfig;
   paragraphs: Array<{ id: string; text: string }>;
   teacherGuidance?: string;
@@ -630,7 +634,11 @@ export class CompositionReviewAdapter {
     const paragraphs = input.paragraphs.map(({ id, text }) => ({ id, text }));
     validateParagraphInput(paragraphs);
     const safeInput = { ...input, paragraphs };
-    const { client, model, baseUrl } = await roleClient(this.settings, this.clientFactory, "content");
+    const { deadlineMs } = input;
+    const remaining = () => deadlineMs === undefined ? Infinity : deadlineMs - Date.now();
+    const factory: OpenAIClientFactory = deadlineMs === undefined ? this.clientFactory
+      : (options) => this.clientFactory({ ...options, deadlineMs });
+    const { client, model, baseUrl } = await roleClient(this.settings, factory, "content");
     const isDeepSeek = new URL(baseUrl).hostname === "api.deepseek.com";
     const isGemini = isGeminiBaseUrl(baseUrl);
     let initialMaxTokens = isGemini ? GEMINI_CONTENT_MAX_TOKENS : CONTENT_RETRY_MAX_TOKENS;
@@ -664,9 +672,10 @@ export class CompositionReviewAdapter {
     const auditEssay = async (
       essay: readonly string[],
       round: number,
-    ): Promise<{ ok: true; round: StructureAuditRound } | { ok: false; reason: "invalid" | "request_failed" }> => {
+    ): Promise<{ ok: true; round: StructureAuditRound } | { ok: false; reason: "invalid" | "request_failed" | "deadline" }> => {
       const tasks = structureTasks!;
       for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (remaining() < MIN_AUDIT_MS) return { ok: false, reason: "deadline" };
         let response: { content: string; truncated: boolean };
         try {
           response = await completionJsonWithFinish(client, {
@@ -789,9 +798,14 @@ export class CompositionReviewAdapter {
           },
         },
       });
+      const stopForDeadline = () => {
+        notes.push("剩余时间不足，已停止结构复核和返修，保留已有最佳稿，请老师核对");
+        return withAudit(best?.result ?? current, false);
+      };
       for (;;) {
         const auditOutcome = await auditEssay(essayOf(current), rounds.length);
         if (!auditOutcome.ok) {
+          if (auditOutcome.reason === "deadline") return stopForDeadline();
           notes.push(
             auditOutcome.reason === "request_failed"
               ? `第 ${rounds.length + 1} 轮结构复核请求失败，未能完成复核`
@@ -805,6 +819,7 @@ export class CompositionReviewAdapter {
         if (!best || bestStructureRound(rounds) === round) best = { result: current, round: round.round };
         let repaired: CompositionReviewResult | null = null;
         while (!repaired && repairAttempts < MAX_STRUCTURE_REPAIRS) {
+          if (remaining() < 2 * MIN_AUDIT_MS) return stopForDeadline();
           repairAttempts += 1;
           // 返修输出无效时保留当前版本，用同一份复核意见再试（计入返修次数）；上游请求失败则立即保留已有最佳版本。
           const repairOutcome = await repairStructure(current, round);

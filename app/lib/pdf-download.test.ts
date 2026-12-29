@@ -379,6 +379,14 @@ describe("PDF 文件下载", () => {
     expect(pdfMock.output).not.toHaveBeenCalled();
   });
 
+  it("导出标记请求携带生成文件的版本", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ ok: true, data: {} }));
+    await markReviewExported("review-1", 7);
+    expect(fetchMock).toHaveBeenCalledWith("/api/reviews/review-1/exported", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expectedRevision: 7 }),
+    });
+  });
+
   it("PDF 下载完成后把记录标记为已导出", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
       ok: true,

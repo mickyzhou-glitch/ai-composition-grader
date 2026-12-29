@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import JSZip from "jszip";
 
 import type { ParagraphEvaluationReport } from "@/src/domain/contracts";
+import { ApiError } from "./api";
 import type { ReviewView } from "./types";
 
 const exportMocks = vi.hoisted(() => ({
@@ -361,6 +362,19 @@ describe("双格式导出编排", () => {
     await expect(downloadLegacyCachedPdf(legacyReview(overrides as Partial<ReviewView>)))
       .rejects.toThrow("没有可下载的旧版 PDF");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("生成后改稿按旧版本回写，提示已下载旧版且不漏标其他篇目（ZIP=%s）", async (zip) => {
+    const items = [review("review-1", 7, "春游", "学生甲"), review("review-2", 4)];
+    mockNewExportApi(items);
+    exportMocks.markExported.mockImplementationOnce(async () => {
+      expect(exportMocks.triggerDownload).toHaveBeenCalledOnce();
+      throw new ApiError("作文已更新", 409, "REVISION_CONFLICT");
+    });
+    const result = zip ? downloadReviewArchive(items.map(({ id }) => id), "pdf") : downloadReview(items[0].id, "docx");
+    await expect(result).rejects.toThrow(/已下载的是旧版，以下 1 篇作文已更新，请重新导出。\s*学生甲（review-1）$/u);
+    expect(exportMocks.markExported).toHaveBeenCalledWith("review-1", 7);
+    if (zip) expect(exportMocks.markExported).toHaveBeenCalledWith("review-2", 4);
   });
 
   it("批量导出超过 20 篇时按每批 20 篇分片调用 export-check，不触发服务端上限报错", async () => {

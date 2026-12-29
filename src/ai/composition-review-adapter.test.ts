@@ -1141,6 +1141,30 @@ describe("CompositionReviewAdapter", () => {
     expect(geminiWithAudit.create.mock.calls[1][0]).toMatchObject({ reasoning_effort: "low" });
   });
 
+  it.each([0, 1, 2])("预算不足时在第 %i 个可选请求后保留已验证的初稿", async (steps) => {
+    const essay = sizedEssay([110, 110, 220, 110, 110]);
+    const { create, adapter, factory } = setup();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    const deadlineMs = 301_000;
+    const reply = (step: number, value: unknown) => async () => {
+      if (step === steps) clock.mockReturnValue(deadlineMs - 10_000);
+      return completion(value);
+    };
+    try {
+      create.mockImplementationOnce(reply(0, { ...validResult, report: { ...report, rewrittenEssay: essay } }))
+        .mockImplementationOnce(reply(1, auditReply(paragraphPlanConfig.structureRequirements, essay, { 1: [1] })))
+        .mockImplementationOnce(reply(2, { ...validResult, report: { ...report, rewrittenEssay: sizedEssay([112, 112, 220, 112, 112]) } }));
+      const result = await adapter.analyzeText({ config: paragraphPlanConfig, paragraphs, deadlineMs });
+      expect(factory).toHaveBeenCalledWith(expect.objectContaining({ deadlineMs }));
+      expect(create).toHaveBeenCalledTimes(steps + 1);
+      expect(result.report.rewrittenEssay).toEqual(essay);
+      expect(result.report.structureAudit).toMatchObject({ passed: false, repairAttempts: steps === 2 ? 1 : 0 });
+      expect(result.report.structureAudit?.note).toContain("剩余时间不足");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("初稿已成功时，结构复核或返修阶段若遇上游 524/网络失败，保留已有有效初稿而非整篇失败", async () => {
     const essay = sizedEssay([110, 110, 220, 110, 110]);
     const audit524 = setup();

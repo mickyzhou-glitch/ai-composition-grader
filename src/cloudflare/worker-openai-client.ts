@@ -528,8 +528,19 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
         let geminiThinkingMode: GeminiThinkingMode = "full";
         const maxRetries = Math.max(0, Math.trunc(options.maxRetries ?? 0));
 
+        // 所有 HTTP 重试、流式降级与退避共用本次调用的截止时间。
+        const start = Date.now();
+        const end = Math.min(start + options.timeout, options.deadlineMs ?? Infinity);
+        const expired = () => new DOMException("AI request deadline exceeded", "TimeoutError");
+        if (end <= start) throw expired();
+        const signal = AbortSignal.timeout(end - start);
+        const waitForRetry = async (response: Response | null, attempt: number) => {
+          const delay = retryDelayMs(response, attempt, options.timeout);
+          if (signal.aborted || Date.now() + delay >= end) throw expired();
+          if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        };
         for (let attempt = 0; ; attempt += 1) {
-          const signal = AbortSignal.timeout(options.timeout);
+          if (signal.aborted || (attempt > 0 && Date.now() >= end)) throw expired();
           const geminiSpec = useStream
             ? buildGeminiNativeStreamSpec(options.baseURL, options.apiKey, requestObject, geminiThinkingMode)
             : null;
@@ -548,8 +559,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
             });
           } catch (error) {
             if (attempt < maxRetries && !signal.aborted && isTransientFetchFailure(error)) {
-              const delay = retryDelayMs(null, attempt, options.timeout);
-              if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+              await waitForRetry(null, attempt);
               continue;
             }
             throw error;
@@ -557,8 +567,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
 
           if (!response.ok && attempt < maxRetries && RETRYABLE_UPSTREAM_STATUSES.has(response.status)) {
             await response.body?.cancel().catch(() => undefined);
-            const delay = retryDelayMs(response, attempt, options.timeout);
-            if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+            await waitForRetry(response, attempt);
             continue;
           }
 
@@ -598,8 +607,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
                 && !signal.aborted
                 && (isTransientFetchFailure(error) || (errStatus !== undefined && RETRYABLE_UPSTREAM_STATUSES.has(errStatus)))
               ) {
-                const delay = retryDelayMs(null, attempt, options.timeout);
-                if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+                await waitForRetry(null, attempt);
                 continue;
               }
               throw error;

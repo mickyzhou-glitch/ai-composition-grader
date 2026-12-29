@@ -39,13 +39,14 @@ export class D1ImageWriter {
     )];
 
     const now = Date.now();
+    const nonce = crypto.randomUUID();
     const nextRevision = expectedRevision + 1;
     const replacedGuard = `EXISTS (
       SELECT 1 FROM reviews
-      WHERE id = ? AND owner_id = ? AND deleting_at IS NULL AND revision = ? AND updated_at = ?
+      WHERE id = ? AND owner_id = ? AND deleting_at IS NULL AND revision = ? AND write_nonce = ?
     )`;
-    const guardBindings = [reviewId, ownerId, nextRevision, now];
-    const outcomes = await this.database.batch([
+    const guardBindings = [reviewId, ownerId, nextRevision, nonce];
+    const outcomes = await this.database.batch<{ id: number; position: number }>([
       this.database.prepare(`
         UPDATE reviews SET status = 'draft', report = NULL, revision = revision + 1,
           image_revision = image_revision + 1, ocr_checkpoint = NULL, report_ocr_revision = NULL,
@@ -53,11 +54,11 @@ export class D1ImageWriter {
           ocr_revision_cached = NULL, export_ready_version = NULL,
           export_blocked_reason = '批改报告尚未完成',
           summary_state_key = CAST(revision + 1 AS TEXT) || ':' || CAST(image_revision + 1 AS TEXT) || ':-1:-1:draft:-1',
-          analysis_run_id = NULL, teacher_reviewed_at = NULL,
+          analysis_run_id = NULL, teacher_reviewed_at = NULL, write_nonce = ?,
           pdf_filename = NULL, pdf_path = NULL, pdf_revision = NULL, exported_at = NULL,
           privacy_consent_version = COALESCE(privacy_consent_version, ?), privacy_consented_at = COALESCE(privacy_consented_at, ?), updated_at = ?
         WHERE id = ? AND owner_id = ? AND deleting_at IS NULL AND revision = ?
-      `).bind(PRIVACY_NOTICE_VERSION, now, now, reviewId, ownerId, expectedRevision),
+      `).bind(nonce, PRIVACY_NOTICE_VERSION, now, now, reviewId, ownerId, expectedRevision),
       this.database.prepare(`
         UPDATE analysis_jobs SET status = 'canceled', finished_at = ?
         WHERE review_id = ? AND owner_id = ? AND status IN ('queued', 'running') AND ${replacedGuard}
@@ -68,10 +69,14 @@ export class D1ImageWriter {
         INSERT INTO review_images (review_id, page_index, path, position, original_name, mime_type, original_path, annotation_path, ai_path, width, height, rotation, crop, created_at)
         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ? WHERE ${replacedGuard}
       `).bind(reviewId, position, image.path, position, image.originalName, image.mimeType, image.path, image.path, image.path, image.width, image.height, now, ...guardBindings)),
+      this.database.prepare(`
+        SELECT id, position FROM review_images WHERE review_id = ? AND ${replacedGuard} ORDER BY position
+      `).bind(reviewId, ...guardBindings),
     ]);
-    if ((outcomes[0]?.meta.changes ?? 0) !== 1) throw new Error("REVISION_CONFLICT");
-
-    const { results = [] } = await this.database.prepare("SELECT id, position FROM review_images WHERE review_id = ? ORDER BY position").bind(reviewId).all<{ id: number; position: number }>();
+    const changes = outcomes[0]?.meta?.changes;
+    if (changes === 0) throw new Error("REVISION_CONFLICT");
+    const results = outcomes.at(-1)?.results;
+    if (changes !== 1 || results?.length !== images.length) throw new Error("IMAGE_WRITE_UNKNOWN");
     return { images: results, revision: nextRevision, replacedPaths };
   }
 }

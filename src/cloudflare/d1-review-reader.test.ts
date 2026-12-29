@@ -1210,8 +1210,194 @@ describe("重新分析与旧报告保护", () => {
         method: "POST", headers,
         body: JSON.stringify({ expectedRevision, studentName: "测试", report: submittedReport, annotations: [] }),
       }), { DB: db } as never);
-    return { ...context, report, approveViaApi, reanalysis: new D1Reanalysis(db) };
+    return { ...context, headers, report, approveViaApi, reanalysis: new D1Reanalysis(db) };
   }
+
+  async function imageUpload() {
+    const { id, db, revision } = await setup();
+    const headers = await sessionHeaders();
+    const objects = new Set([`users/u1/reviews/${id}/images/page.jpg`]);
+    const files = {
+      put: vi.fn(async (key: string) => { objects.add(key); }),
+      delete: vi.fn(async (keys: string[]) => { keys.forEach((key) => objects.delete(key)); }),
+    };
+    const upload = (expectedRevision = revision) => {
+      const form = new FormData();
+      form.set("expectedRevision", String(expectedRevision));
+      form.set("privacyConfirmed", "true");
+      form.set("privacyNoticeVersion", "2026-07-22");
+      form.set("imageMeta", JSON.stringify([{ width: 800, height: 1000 }]));
+      form.append("images", new File([new Uint8Array([0xff, 0xd8, 0xff])], "page.jpg", { type: "image/jpeg" }));
+      return worker.fetch(new Request(`https://grader.workers.dev/api/reviews/${id}/images`, {
+        method: "POST", headers: { cookie: headers.cookie }, body: form,
+      }), { DB: db, FILES: files } as never);
+    };
+    const liveKeys = () => sqlite.prepare("SELECT path FROM review_images WHERE review_id = ?").all(id)
+      .map((row) => `users/u1/reviews/${id}/${(row as { path: string }).path}`);
+    return { db, files, objects, upload, liveKeys, revision };
+  }
+
+  it("同毫秒两次换图均通过预读，只有胜者能写子表，冲突方只删除自己的新图", async () => {
+    const { db, files, objects, upload, liveKeys } = await imageUpload();
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const original = db.batch.bind(db);
+    let reached!: () => void;
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { reached = resolve; });
+    const released = new Promise<void>((resolve) => { resume = resolve; });
+    vi.spyOn(db, "batch").mockImplementationOnce(async (statements) => {
+      reached();
+      await released;
+      return original(statements);
+    });
+    const loser = upload();
+    await paused;
+    const winner = await upload();
+    resume();
+    expect(winner.status).toBe(200);
+    expect((await loser).status).toBe(409);
+    const [[lost], [won]] = files.put.mock.calls;
+    expect(liveKeys()).toEqual([won]);
+    expect([...objects]).toEqual([won]);
+    expect(files.delete).toHaveBeenCalledWith([lost]);
+  });
+
+  it("换图已提交但响应丢失，D1 仍引用的新图不会被删除", async () => {
+    const { db, files, objects, upload, liveKeys } = await imageUpload();
+    const original = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementationOnce(async (statements) => {
+      await original(statements);
+      throw new Error("lost response");
+    });
+    expect((await upload()).status).toBe(500);
+    const key = files.put.mock.calls[0][0];
+    expect(liveKeys()).toEqual([key]);
+    expect(objects.has(key)).toBe(true);
+    expect(files.delete).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("换图冲突只在明确无引用时清理上传，回查失败=%s", async (fail) => {
+    const { db, files, objects, upload, revision } = await imageUpload();
+    const prepare = db.prepare.bind(db);
+    vi.spyOn(db, "prepare").mockImplementation((sql) => {
+      if (fail && sql.includes("AS unreferenced")) throw new Error("D1 unavailable");
+      return prepare(sql);
+    });
+    expect((await upload(revision - 1)).status).toBe(409);
+    const key = files.put.mock.calls[0][0];
+    expect(objects.has(key)).toBe(fail);
+    expect(files.delete).toHaveBeenCalledTimes(fail ? 0 : 1);
+  });
+
+  it.each([
+    ["analyze", false], ["revision-request", false], ["batch-reanalysis", false],
+    ["revision-request", true], ["batch-reanalysis", true],
+  ] as const)("%s 入库即待派发，发送失败满一分钟后补发，成功才清标记（入库响应丢失=%s）", async (entry, lost) => {
+    const { db, id, revision, jobs, headers } = await setupReport();
+    const original = db.batch.bind(db);
+    if (lost) vi.spyOn(db, "batch").mockImplementationOnce(async (statements) => {
+      await original(statements);
+      throw new Error("lost response");
+    });
+    const expectedRevision = revision + 1;
+    const batch = entry === "batch-reanalysis";
+    const path = batch ? entry : `${id}/${entry}`;
+    const body = batch ? { items: [{ reviewId: id, expectedRevision }] }
+      : entry === "analyze" ? {} : { expectedRevision, commonIssue: "", contentSuggestion: "修改开头" };
+    const pending = () => sqlite.prepare("SELECT id, error_code, created_at FROM analysis_jobs WHERE status = 'queued'").get() as
+      { id: string; error_code: string | null; created_at: number };
+    const markers: Array<string | null> = [];
+    const fail = vi.fn(async () => {
+      markers.push(pending().error_code);
+      throw new Error("queue unavailable");
+    });
+    const response = await worker.fetch(new Request(`https://grader.workers.dev/api/reviews/${path}`, {
+      method: "POST", headers, body: JSON.stringify(body),
+    }), { DB: db, ANALYSIS_QUEUE: { send: fail, sendBatch: fail } } as never);
+    expect(response.status).toBe(batch ? 200 : 202);
+    expect(markers).toEqual(["QUEUE_PENDING"]);
+    const job = pending();
+    const now = vi.spyOn(Date, "now").mockReturnValue(job.created_at + 59_999);
+    expect(await jobs.dispatchPendingQueue({ sendBatch: fail })).toBe(0);
+    expect(fail).toHaveBeenCalledOnce();
+    now.mockReturnValue(job.created_at + 60_000);
+    await expect(jobs.dispatchPendingQueue({ sendBatch: fail })).rejects.toThrow("queue unavailable");
+    expect(markers).toEqual(["QUEUE_PENDING", "QUEUE_PENDING"]);
+    expect(await jobs.dispatchPendingQueue({ sendBatch: async (messages) => {
+      expect(messages).toEqual([{ body: { jobId: job.id } }]);
+      expect(pending().error_code).toBe("QUEUE_PENDING");
+    } })).toBe(1);
+    expect(pending().error_code).toBeNull();
+  });
+
+  it.each(["完整", "丢失", "部分缺失"])("单篇入队不另查新任务，异常时识别自身并派发（响应%s）", async (outcome) => {
+    const { db, id } = await setup();
+    const headers = await sessionHeaders();
+    const prepare = vi.spyOn(db, "prepare");
+    const original = db.batch.bind(db);
+    if (outcome !== "完整") vi.spyOn(db, "batch").mockImplementationOnce(async (statements) => {
+      const result = await original(statements);
+      if (outcome === "部分缺失") return result.slice(0, 1);
+      throw new Error("lost response");
+    });
+    const send = vi.fn().mockResolvedValue(undefined);
+    const submit = () => worker.fetch(new Request(`https://grader.workers.dev/api/reviews/${id}/analyze`, {
+      method: "POST", headers, body: "{}",
+    }), { DB: db, ANALYSIS_QUEUE: { send } } as never);
+    const response = await submit();
+    expect(response.status).toBe(202);
+    const { data } = await response.json() as { data: { id: string } };
+    expect(send).toHaveBeenCalledWith({ jobId: data.id });
+    expect(sqlite.prepare("SELECT id, error_code FROM analysis_jobs").get()).toEqual({ id: data.id, error_code: null });
+    expect(sqlite.prepare("SELECT analysis_run_id FROM reviews WHERE id = ?").get(id)).toEqual({ analysis_run_id: data.id });
+    if (outcome === "完整") {
+      expect(prepare.mock.calls.filter(([sql]) => /^\s*SELECT[\s\S]*FROM analysis_jobs/iu.test(sql))).toHaveLength(1);
+    }
+    expect((await submit()).status).toBe(202);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("消费者认领即清待派发标记，重复投递只执行一次", async () => {
+    const { enqueue, consume } = await setup();
+    const id = await enqueue();
+    const states: unknown[] = [];
+    const recognize = vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockImplementation(async () => {
+      states.push(sqlite.prepare("SELECT status, error_code FROM analysis_jobs WHERE id = ?").get(id));
+      return unreadable;
+    });
+    await consume(id);
+    await consume(id);
+    expect(states).toEqual([{ status: "running", error_code: null }]);
+    expect(recognize).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("导出 rev7 后改为 rev8，拒绝标记新版，兼容无版本旧请求（写入前竞态=%s）", async (race) => {
+    const { id, db, headers, revision, approveViaApi } = await setupReport();
+    expect((await approveViaApi(revision + 1)).status).toBe(200);
+    sqlite.prepare("UPDATE reviews SET revision = 7 WHERE id = ?").run(id);
+    const mark = (expectedRevision?: number) => worker.fetch(new Request(
+      `https://grader.workers.dev/api/reviews/${id}/exported`, {
+        method: "POST", headers, body: expectedRevision === undefined ? undefined : JSON.stringify({ expectedRevision }),
+      }), { DB: db } as never);
+    const change = () => sqlite.prepare("UPDATE reviews SET revision = 8 WHERE id = ?").run(id);
+    if (race) {
+      const prepare = db.prepare.bind(db);
+      vi.spyOn(db, "prepare").mockImplementation((sql) => {
+        if (sql.includes("UPDATE reviews SET status = 'exported'")) change();
+        return prepare(sql);
+      });
+    } else change();
+    const conflict = await mark(7);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "REVISION_CONFLICT", details: { conflictIds: [id], conflictCount: 1 } },
+    });
+    expect(sqlite.prepare("SELECT revision, status, exported_at FROM reviews WHERE id = ?").get(id))
+      .toEqual({ revision: 8, status: "ready_for_review", exported_at: null });
+    expect((await mark(-1)).status).toBe(400);
+    expect((await mark(race ? 8 : undefined)).status).toBe(200);
+    expect(sqlite.prepare("SELECT status FROM reviews WHERE id = ?").get(id)).toEqual({ status: "exported" });
+  });
 
   it.each(["单篇退回", "批量退回", "提交后台修改"])("%s 后任务失败，旧报告不能回队、审核或导出", async (entry) => {
     const { id, revision, reanalysis, enqueue, consume, reader, writer, approveViaApi } = await setupReport();
@@ -1290,8 +1476,11 @@ describe("重新分析与旧报告保护", () => {
     const { id, revision, enqueue, consume, reader, writer, approveViaApi } = await setupReport();
     vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockResolvedValue(recognized);
     const content = vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockRejectedValue(new Error("AI_REQUEST_FAILED"));
+    const start = Date.now();
     await consume(await enqueue());
     expect(content).toHaveBeenCalledOnce();
+    expect(content.mock.calls[0][0].deadlineMs).toBeGreaterThanOrEqual(start + 14 * 60_000);
+    expect(content.mock.calls[0][0].deadlineMs).toBeLessThanOrEqual(Date.now() + 14 * 60_000);
     expect(await reader.get("u1", id)).toMatchObject({ status: "failed", reportStale: true, ocr: { ocrRevision: 1 } });
     expect(await reader.queue("u1")).toEqual([]);
     expect((await approveViaApi(revision + 1)).status).toBe(409);

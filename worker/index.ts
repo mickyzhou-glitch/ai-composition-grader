@@ -9,7 +9,7 @@ import { D1ReviewReader } from "../src/cloudflare/d1-review-reader";
 import { D1ReviewWriter } from "../src/cloudflare/d1-review-writer";
 import { ClassRosterValidationError, D1ClassRosters } from "../src/cloudflare/d1-class-rosters";
 import { extractReportSummaryFields } from "../src/cloudflare/review-summary-state";
-import { D1AnalysisJobs, isRunningJobExpired, MAX_CLOUD_ANALYSIS_RUN_MS, STAGE_HEARTBEAT_INTERVAL_MS, STAGE_LEASE_MS } from "../src/cloudflare/d1-analysis-jobs";
+import { D1AnalysisJobs, InvalidAnalysisInputError, isRunningJobExpired, MAX_CLOUD_ANALYSIS_RUN_MS, STAGE_HEARTBEAT_INTERVAL_MS, STAGE_LEASE_MS } from "../src/cloudflare/d1-analysis-jobs";
 import { runCloudMaintenance } from "../src/cloudflare/d1-maintenance";
 import {
   D1Reanalysis,
@@ -129,36 +129,13 @@ function reanalysisFailure(error: unknown): Response {
   );
 }
 
-function queueDispatchFailure(): Response {
-  return apiError("QUEUE_DISPATCH_FAILED", "任务提交失败，请稍后重试", 503);
-}
-
-async function compensateQueueDispatch(
-  reanalysis: D1Reanalysis,
-  ownerId: string,
-  jobIds: string[],
-): Promise<Response> {
+async function dispatchOrDefer(db: D1Database, ids: string[], send: () => Promise<unknown>) {
   try {
-    await reanalysis.markDispatchFailed(ownerId, jobIds);
-    return queueDispatchFailure();
+    await new D1AnalysisJobs(db).dispatchQueued(ids, send);
   } catch {
-    return apiError("INTERNAL_ERROR", "服务暂时不可用，请稍后重试", 500);
+    // Jobs were committed with QUEUE_PENDING. Cron can safely resend them.
+    console.warn(JSON.stringify({ event: "analysis_dispatch_deferred", count: ids.length }));
   }
-}
-
-async function failBatchCommit(
-  reanalysis: D1Reanalysis,
-  ownerId: string,
-  error: D1ReanalysisBatchError,
-): Promise<Response> {
-  if (error.jobIds.length > 0) {
-    try {
-      await reanalysis.markDispatchFailed(ownerId, error.jobIds);
-    } catch {
-      // The response remains deliberately generic whether compensation succeeds or fails.
-    }
-  }
-  return apiError("INTERNAL_ERROR", "服务暂时不可用，请稍后重试", 500);
 }
 
 type ValidationIssue = {
@@ -418,6 +395,29 @@ async function ingestRuleCandidates(
     await new D1RuleCandidates(env.DB).ingest(ownerId, title, withStudent);
   } catch (error) {
     console.error(JSON.stringify({ event: "rule_candidate_ingest_failed", reviewId, error: error instanceof Error ? error.message : String(error) }));
+  }
+}
+
+// A lost D1 response can mean the new images are already live. Never infer
+// that an object is disposable from a failed write or a missing query result.
+async function deleteUnreferencedImages(env: WorkerEnv, ownerId: string, reviewId: string, paths: string[]) {
+  if (!paths.length) return;
+  try {
+    const keys: string[] = [];
+    for (const path of paths) {
+      const key = `users/${ownerId}/reviews/${reviewId}/${path}`;
+      const row = await env.DB.prepare(`
+        SELECT NOT EXISTS (
+          SELECT 1 FROM review_images
+          WHERE ? IN (path, original_path, annotation_path, ai_path)
+             OR ? IN (path, original_path, annotation_path, ai_path)
+        ) AS unreferenced
+      `).bind(path, key).first<{ unreferenced: number }>();
+      if (row?.unreferenced === 1) keys.push(key);
+    }
+    if (keys.length) await env.FILES.delete(keys);
+  } catch {
+    console.warn(JSON.stringify({ event: "image_cleanup_deferred", count: paths.length }));
   }
 }
 
@@ -1003,7 +1003,20 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     if (reviewExportMatch && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
       const reviewId = decodeURIComponent(reviewExportMatch[1]);
-      const exported = await new D1ReviewWriter(env.DB).markExported(user.id, reviewId);
+      let expectedRevision: number | undefined;
+      try {
+        const body = await request.text();
+        ({ expectedRevision } = z.object({ expectedRevision: z.number().int().nonnegative().optional() })
+          .strict().parse(body ? JSON.parse(body) : {}));
+      } catch {
+        return apiError("VALIDATION_ERROR", "导出版本无效", 400);
+      }
+      const exported = await new D1ReviewWriter(env.DB).markExported(user.id, reviewId, expectedRevision);
+      if (!exported && expectedRevision !== undefined) {
+        return apiError("REVISION_CONFLICT", "作文已更新，请重新导出", 409, {
+          conflictIds: [reviewId], conflictCount: 1,
+        });
+      }
       if (!exported) return apiError("EXPORT_NOT_AVAILABLE", "仅已完成且未变更的批改记录可以标记为已导出", 422);
       return Response.json({ ok: true, data: { id: reviewId, status: "exported" } }, { headers: { "cache-control": "no-store" } });
     }
@@ -1071,11 +1084,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
       } catch (error) {
         return reanalysisFailure(error);
       }
-      try {
-        await env.ANALYSIS_QUEUE.send({ jobId: result.job.id });
-      } catch {
-        return compensateQueueDispatch(reanalysis, user.id, [result.job.id]);
-      }
+      await dispatchOrDefer(env.DB, [result.job.id], () => env.ANALYSIS_QUEUE.send({ jobId: result.job.id }));
       {
         const revision = input as { commonIssue: string };
         const opinions: RuleSourceOpinion[] = revision.commonIssue.trim()
@@ -1121,17 +1130,14 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
         data = await reanalysis.commitBatch(user.id, items, { applyCurrentFramework });
       } catch (error) {
         if (error instanceof D1ReanalysisBatchError) {
-          return failBatchCommit(reanalysis, user.id, error);
+          return apiError("INTERNAL_ERROR", "部分任务可能已提交，请刷新后重试", 500, {
+            submittedIds: error.submitted.map(({ reviewId }) => reviewId),
+          });
         }
         return reanalysisFailure(error);
       }
-      if (data.submitted.length > 0) {
-        try {
-          await env.ANALYSIS_QUEUE.sendBatch(data.submitted.map(({ jobId }) => ({ body: { jobId } })));
-        } catch {
-          return compensateQueueDispatch(reanalysis, user.id, data.submitted.map(({ jobId }) => jobId));
-        }
-      }
+      const ids = data.submitted.map(({ jobId }) => jobId);
+      await dispatchOrDefer(env.DB, ids, () => env.ANALYSIS_QUEUE.sendBatch(ids.map((jobId) => ({ body: { jobId } }))));
       return Response.json({ ok: true, data }, { headers: { "cache-control": "no-store" } });
     }
     const reviewMatch = /^\/api\/reviews\/([^/]+)$/u.exec(url.pathname);
@@ -1217,32 +1223,20 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
         try {
           await Promise.all(prepared.map((image, index) => env.FILES.put(keys[index], image.data, { httpMetadata: { contentType: image.mimeType } })));
           const saved = await new D1ImageWriter(env.DB).replace(user.id, reviewId, expectedRevision, prepared, privacyConfirmed);
-          const newKeySet = new Set(keys);
-          const obsoleteKeys = [...new Set(saved.replacedPaths
-            .filter((path) => /^images\/[^/\\\0]+$/u.test(path))
-            .map((path) => `users/${user.id}/reviews/${reviewId}/${path}`)
-            .filter((key) => !newKeySet.has(key)))];
-          if (obsoleteKeys.length > 0) {
-            await runInBackground(ctx, Promise.resolve(env.FILES.delete(obsoleteKeys)).then(
-              () => undefined,
-              (cleanupError) => {
-                console.warn(JSON.stringify({
-                  event: "replaced_images_cleanup_failed",
-                  reviewId,
-                  count: obsoleteKeys.length,
-                  error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-                }));
-              },
-            ));
-          }
+          const obsolete = saved.replacedPaths.filter((path) =>
+            /^images\/[^/\\\0]+$/u.test(path) && !prepared.some((image) => image.path === path));
+          await runInBackground(ctx, deleteUnreferencedImages(env, user.id, reviewId, obsolete));
           return Response.json(
             { ok: true, data: { images: saved.images, revision: saved.revision } },
             { headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
           );
         } catch (error) {
-          await Promise.resolve(env.FILES.delete(keys)).catch(() => undefined);
-          const code = error instanceof Error ? error.message : "VALIDATION_ERROR";
-          return apiError(code, code === "PRIVACY_CONFIRMATION_REQUIRED" ? "请先确认真实作文上传说明" : "图片上传失败", code === "REVISION_CONFLICT" ? 409 : 400);
+          await deleteUnreferencedImages(env, user.id, reviewId, prepared.map(({ path }) => path));
+          const code = error instanceof Error ? error.message : null;
+          if (code === "REVISION_CONFLICT") return apiError(code, "作文状态已更新，请刷新后重试", 409);
+          if (code === "PRIVACY_CONFIRMATION_REQUIRED") return apiError(code, "请先确认真实作文上传说明", 400);
+          if (code === "REVIEW_NOT_FOUND") return apiError(code, "批改记录不存在", 404);
+          return apiError("IMAGE_WRITE_UNKNOWN", "图片保存结果未确认，请刷新查看", 500);
         }
       } catch {
         return apiError("INVALID_IMAGE", "仅支持 JPG、PNG、WebP，且单张不超过 20MB", 422);
@@ -1311,17 +1305,13 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
       try {
         const reviewId = decodeURIComponent(analyzeMatch[1]);
         const input = request.headers.get("content-type")?.includes("application/json")
-          ? await request.json() as { teacherGuidance?: unknown; mode?: unknown }
+          ? await request.json().catch(() => { throw new InvalidAnalysisInputError(); })
           : undefined;
         const result = await new D1AnalysisJobs(env.DB).enqueue(user.id, reviewId, input);
         if (!result.job) return apiError("REVIEW_NOT_FOUND", "批改记录不存在", 404);
         if (result.newlyQueued) {
           const jobId = (result.job as { id: string }).id;
-          try {
-            await env.ANALYSIS_QUEUE.send({ jobId });
-          } catch {
-            return compensateQueueDispatch(new D1Reanalysis(env.DB), user.id, [jobId]);
-          }
+          await dispatchOrDefer(env.DB, [jobId], () => env.ANALYSIS_QUEUE.send({ jobId }));
         }
         return Response.json({ ok: true, data: result.job }, { status: 202, headers: { "cache-control": "no-store" } });
       } catch (error) {
@@ -1334,7 +1324,8 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
         if (code === "OCR_NOT_FOUND") return apiError(code, "识别原文不存在或已失效", 409);
         if (code === "OCR_V2_REQUIRED") return apiError(code, "当前识别原文需要重新识别", 409);
         if (code === "ANALYSIS_CONFLICT") return apiError(code, "作文状态已更新，请重试", 409);
-        return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+        if (error instanceof InvalidAnalysisInputError) return apiError("VALIDATION_ERROR", "请求参数无效", 400);
+        return apiError("INTERNAL_ERROR", "服务暂时不可用，请稍后重试", 500);
       }
     }
     const analyzeStatusMatch = /^\/api\/reviews\/([^/]+)\/analyze\/status$/u.exec(url.pathname);
@@ -1516,6 +1507,9 @@ const worker = {
   },
   async queue(batch: MessageBatch<{ jobId: string }>, env: WorkerEnv): Promise<void> {
     for (const message of batch.messages) {
+      const startedAt = Date.now();
+      // 队列执行上限 15 分钟。识图、初稿、复核及返修共享预算，最后一分钟留给校验与写库。
+      const deadlineMs = startedAt + 14 * 60_000;
       const job = await env.DB.prepare(`
         SELECT analysis_jobs.id, analysis_jobs.review_id, analysis_jobs.owner_id,
           analysis_jobs.mode, analysis_jobs.attempt, analysis_jobs.available_at, analysis_jobs.teacher_guidance, analysis_jobs.status,
@@ -1559,13 +1553,12 @@ const worker = {
         continue;
       }
       const expectedAttempt = Math.max(0, Math.trunc(job.attempt ?? 0));
-      const startedAt = Date.now();
       try {
         const claimNow = Date.now();
         const hardDeadlineAt = claimNow + MAX_CLOUD_ANALYSIS_RUN_MS;
         const nextLease = (nowMs = Date.now()) => Math.min(hardDeadlineAt, nowMs + STAGE_LEASE_MS);
         const claim = await env.DB.prepare(`
-          UPDATE analysis_jobs SET status = 'running', started_at = ?, lease_expires_at = ?
+          UPDATE analysis_jobs SET status = 'running', started_at = ?, lease_expires_at = ?, error_code = NULL
           WHERE id = ? AND status = 'queued' AND COALESCE(attempt, 0) = ? AND COALESCE(available_at, 0) <= ?
         `).bind(claimNow, nextLease(claimNow), job.id, expectedAttempt, claimNow).run();
         if (claim.meta.changes !== 1) { message.retry({ delaySeconds: 60 }); continue; }
@@ -1580,7 +1573,7 @@ const worker = {
             ...(route.profileId ? { contentProfileId: route.profileId } : {}),
           };
         };
-        const vision = new VisionOcrAdapter(settings, { clientFactory: createWorkerOpenAIClient });
+        const vision = new VisionOcrAdapter(settings, { clientFactory: (options) => createWorkerOpenAIClient({ ...options, deadlineMs }) });
         const content = new CompositionReviewAdapter(settings, { clientFactory: createWorkerOpenAIClient });
         const ocr = new D1OcrCheckpointRepository(env.DB);
         let previousReport = null;
@@ -1649,7 +1642,7 @@ const worker = {
             if (job.report && result.pages.some((page) => !page.readable)) throw new Error("OCR_UNREADABLE");
             return logStep("save_ocr", () => ocr.saveRecognized(ownerId, reviewId, sourceRevision, result, job.id));
           },
-          analyzeText: (input) => logStep("generate_review", () => content.analyzeText(input)),
+          analyzeText: (input) => logStep("generate_review", () => content.analyzeText({ ...input, deadlineMs })),
           updateStage: async (jobId, stage) => {
             const result = await env.DB.prepare(
               "UPDATE analysis_jobs SET progress_stage = ?, lease_expires_at = ? WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?",

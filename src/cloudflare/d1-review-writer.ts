@@ -497,7 +497,7 @@ export class D1ReviewWriter {
     throw new RevisionConflictError();
   }
 
-  async markExported(ownerId: string, reviewId: string): Promise<boolean> {
+  async markExported(ownerId: string, reviewId: string, expectedRevision?: number): Promise<boolean> {
     const [current, imageResult] = await Promise.all([
       this.database.prepare(`
         SELECT revision, report, image_revision, ocr_checkpoint, report_ocr_revision, teacher_reviewed_at
@@ -521,7 +521,7 @@ export class D1ReviewWriter {
         height: number;
       }>(),
     ]);
-    if (!current) return false;
+    if (!current || (expectedRevision !== undefined && current.revision !== expectedRevision)) return false;
     let cachedOcrRevision: number | null = null;
     try {
       const report = current.report === null ? null : JSON.parse(current.report);
@@ -574,7 +574,7 @@ export class D1ReviewWriter {
         AND json_extract(ocr_checkpoint, '$.sourceRevision') = image_revision
         AND json_extract(ocr_checkpoint, '$.version') = 2
         AND report_ocr_revision = json_extract(ocr_checkpoint, '$.ocrRevision')
-    `).bind(now, now, cachedOcrRevision, readyVersion, exportedStateKey, reviewId, ownerId, current.revision).run();
+    `).bind(now, now, cachedOcrRevision, readyVersion, exportedStateKey, reviewId, ownerId, expectedRevision ?? current.revision).run();
     return updated.meta.changes > 0;
   }
 
