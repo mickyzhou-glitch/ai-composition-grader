@@ -52,6 +52,8 @@ export function describePublicAnalysisFailure(input: {
   } else if (errorCode === "ANALYSIS_TIMEOUT" || errorCode === "ANALYSIS_ABORTED") {
     summary = analysisInterruptedMessage(input.progressStage);
     if (image) summary = summary.replace("，请重新分析", `，涉及第 ${image} 张图片，请重新分析`);
+  } else if (errorCode === "OCR_UNREADABLE") {
+    summary = "本次重新识别时图片看不清，请重拍后再分析。已保留原报告和识别原文。";
   } else if (errorCode === "AI_SETTINGS_INCOMPLETE") {
     summary = "请联系管理员检查 AI 服务设置后再试";
   } else if (errorCode.startsWith("AI_INVALID_RESPONSE_rewritten_essay_chars_")) {

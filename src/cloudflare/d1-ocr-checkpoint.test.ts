@@ -93,7 +93,7 @@ function editingRepository(checkpoint: OcrCheckpointV1 | OcrCheckpointV2) {
 
 describe("D1OcrCheckpointRepository", () => {
   it("saves a version 2 checkpoint with stable IDs and cross-page segments", async () => {
-    const saved = statement({ changes: 1 });
+    const saved = statement({ first: { ocr_revision_cached: 0 } });
     const database = { prepare: vi.fn(() => saved) } as unknown as D1Database;
 
     const checkpoint = await new D1OcrCheckpointRepository(database).saveRecognized(
@@ -110,7 +110,7 @@ describe("D1OcrCheckpointRepository", () => {
   });
 
   it("rejects a recognized result when the captured image revision changed", async () => {
-    const saved = statement({ changes: 0 });
+    const saved = statement({ first: null });
     const database = { prepare: vi.fn(() => saved) } as unknown as D1Database;
 
     await expect(new D1OcrCheckpointRepository(database).saveRecognized(

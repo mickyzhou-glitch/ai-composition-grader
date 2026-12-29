@@ -4,6 +4,7 @@ import { CloudAnalysisConflictError } from "./cloud-analysis-pipeline";
 const KNOWN_FAILURES = new Set([
   "AI_SETTINGS_INCOMPLETE",
   "OCR_NOT_FOUND",
+  "OCR_UNREADABLE",
   "OCR_V2_REQUIRED",
   "AI_IMAGE_UNAVAILABLE",
   "AI_IMAGE_UNSUPPORTED",

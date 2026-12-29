@@ -136,7 +136,7 @@ export function BatchReanalysisDialog({
         </div> : null}
 
         {hasResult && result ? <div className="batch-reanalysis-body" role="status">
-          <p className="batch-reanalysis-summary">已提交 <strong>{submittedCount}</strong> 篇重新分析任务{resultSkippedCount > 0 ? `，${resultSkippedCount} 篇保留选择` : "。"}</p>
+          <p className="batch-reanalysis-summary">已提交 <strong>{submittedCount}</strong> 篇{submittedCount > 0 ? "，后台处理中" : ""}{resultSkippedCount > 0 ? `，${resultSkippedCount} 篇保留选择` : "。"}</p>
           {resultSkippedCount > 0 ? <section className="batch-reanalysis-skipped" aria-labelledby="batch-reanalysis-result-skipped-title">
             <h3 id="batch-reanalysis-result-skipped-title">未提交的作文</h3>
             <ul>{result.skipped.map((item) => <li key={item.reviewId}><span>{item.studentName || "作文"}{item.title ? ` · ${item.title}` : ""}</span><span>{item.reason}</span></li>)}</ul>

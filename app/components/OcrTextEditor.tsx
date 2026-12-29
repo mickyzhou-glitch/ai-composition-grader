@@ -10,11 +10,13 @@ type OcrView = NonNullable<ReviewView["ocr"]>;
 
 export function OcrTextEditor({
   reviewId,
+  imageRevision,
   ocr,
   disabled,
   onSaved,
 }: {
   reviewId: string;
+  imageRevision?: number;
   ocr: OcrView;
   disabled: boolean;
   onSaved: (review: ReviewView) => void;
@@ -34,6 +36,7 @@ export function OcrTextEditor({
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          expectedImageRevision: imageRevision,
           expectedOcrRevision: ocr.ocrRevision,
           paragraphs: texts.map((text, index) => ({
             paragraphId: paragraphs[index].id,

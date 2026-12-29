@@ -42,7 +42,7 @@ import { ADVICE_ACTIONS_RULE, REVISED_QUOTES_RULE, sanitizeRevisedQuotes } from 
 import { countHanCharacters } from "../domain/sample-writing-requirements";
 import { buildSampleWritingRule } from "./sample-writing-requirements";
 import { buildStructureReviewRule } from "./structure-review-requirements";
-import type { StructureAuditRound } from "../domain/structure-audit";
+import { bestStructureRound, type StructureAuditRound } from "../domain/structure-audit";
 import {
   MAX_STRUCTURE_REPAIRS,
   OPENING_NO_SUPPRESSION_ELEMENT,
@@ -52,7 +52,6 @@ import {
   parseStructureTasks,
   structureAuditPrompt,
   structureAuditResponseSchema,
-  structureFailureCount,
   structureRepairFeedback,
 } from "./structure-audit";
 
@@ -775,7 +774,7 @@ export class CompositionReviewAdapter {
       const rounds: StructureAuditRound[] = [];
       const notes: string[] = [];
       let current = result;
-      let best: { result: CompositionReviewResult; failures: number; round: number } | null = null;
+      let best: { result: CompositionReviewResult; round: number } | null = null;
       let repairAttempts = 0;
       const withAudit = (target: CompositionReviewResult, passed: boolean): CompositionReviewResult => ({
         ...target,
@@ -803,8 +802,7 @@ export class CompositionReviewAdapter {
         const round = auditOutcome.round;
         rounds.push(round);
         if (round.passed) return withAudit(current, true);
-        const failures = structureFailureCount(round);
-        if (!best || failures < best.failures) best = { result: current, failures, round: round.round };
+        if (!best || bestStructureRound(rounds) === round) best = { result: current, round: round.round };
         let repaired: CompositionReviewResult | null = null;
         while (!repaired && repairAttempts < MAX_STRUCTURE_REPAIRS) {
           repairAttempts += 1;

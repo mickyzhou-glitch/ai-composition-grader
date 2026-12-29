@@ -342,7 +342,7 @@ describe("历史首页", () => {
     expect(screen.getByText("没有找到同名的已保存题目框架")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "确认重新分析 1 篇" }));
 
-    expect(await screen.findByText((_, element) => element instanceof HTMLElement && element.classList.contains("batch-reanalysis-summary"))).toHaveTextContent("已提交 1 篇重新分析任务，1 篇保留选择");
+    expect(await screen.findByText((_, element) => element instanceof HTMLElement && element.classList.contains("batch-reanalysis-summary"))).toHaveTextContent("已提交 1 篇，后台处理中，1 篇保留选择");
     expect(screen.getByText("已选择 1 篇")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith("/api/reviews/batch-reanalysis", expect.objectContaining({ method: "POST" }));
     expect(JSON.parse(String(fetchMock.mock.calls.find(([input]) => String(input) === "/api/reviews/batch-reanalysis")?.[1]?.body))).toEqual({
@@ -430,21 +430,6 @@ describe("历史首页", () => {
           skipped: [],
         });
       }
-      const statusMatch = /^\/api\/reviews\/([^/]+)\/analyze\/status$/u.exec(url);
-      if (statusMatch) {
-        return json({
-          job: {
-            id: `job-${decodeURIComponent(statusMatch[1])}`,
-            reviewId: statusMatch[1],
-            status: "succeeded",
-            progressStage: "saving_result",
-            message: null,
-            detail: null,
-            createdAt: "2026-08-22T09:30:00.000Z",
-            finishedAt: "2026-08-22T09:31:00.000Z",
-          },
-        });
-      }
       throw new Error(`Unexpected request: ${url}`);
     });
     const user = userEvent.setup();
@@ -454,7 +439,7 @@ describe("历史首页", () => {
     await user.selectOptions(screen.getByLabelText("班级筛选"), "class:六（1）班");
     await user.click(screen.getByRole("button", { name: `一键重新批改失败作文（${BATCH_REANALYSIS_LIMIT + 1}）` }));
 
-    expect(await screen.findByText(`重新批改结束：已提交 ${BATCH_REANALYSIS_LIMIT + 1} 篇。`)).toBeVisible();
+    expect(await screen.findByText(`已提交 ${BATCH_REANALYSIS_LIMIT + 1} 篇，后台处理中`)).toBeVisible();
     expect(previews).toEqual([
       failed.slice(0, BATCH_REANALYSIS_LIMIT).map(({ id }) => id),
       [failed[BATCH_REANALYSIS_LIMIT].id],
@@ -494,11 +479,11 @@ describe("历史首页", () => {
 
     await user.click(await screen.findByRole("button", { name: "一键重新批改失败作文（1）" }));
 
-    expect(await screen.findByText("重新批改结束：已提交 0 篇，跳过 1 篇")).toBeVisible();
+    expect(await screen.findByText("已提交 0 篇，跳过 1 篇")).toBeVisible();
     expect(screen.getByText("林晓：原始图片不存在，无法重新识别")).toBeVisible();
   });
 
-  it("失败作文在列表显示中文原因，一键重新批改后汇总这次的失败原因", async () => {
+  it("重批入队后即使列表刷新仍在等待也释放勾选和导出，不再逐篇查询任务", async () => {
     const failed = {
       ...review,
       id: "failed-1",
@@ -511,9 +496,14 @@ describe("历史首页", () => {
         detail: "upstream 502",
       },
     };
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    let initial = true;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
-      if (url.startsWith("/api/reviews?summary=1")) return json([failed]);
+      if (url.startsWith("/api/reviews?summary=1")) {
+        if (!initial) return new Promise<Response>(() => {});
+        initial = false;
+        return json([failed, exportableReview]);
+      }
       if (url === "/api/reviews/batch-reanalysis/preview" && init?.method === "POST") {
         return json({
           matched: [{
@@ -533,20 +523,6 @@ describe("历史首页", () => {
           skipped: [],
         });
       }
-      if (url === "/api/reviews/failed-1/analyze/status") {
-        return json({
-          job: {
-            id: "job-failed-1",
-            reviewId: "failed-1",
-            status: "failed",
-            progressStage: "reading_images",
-            message: "第 2 张图片读取失败，请重新上传后再分析",
-            detail: "image 2 unreadable",
-            createdAt: "2026-08-22T09:30:00.000Z",
-            finishedAt: "2026-08-22T09:31:00.000Z",
-          },
-        });
-      }
       throw new Error(`Unexpected request: ${url}`);
     });
     const user = userEvent.setup();
@@ -556,8 +532,45 @@ describe("历史首页", () => {
     expect(screen.getByText("查看原始信息")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "一键重新批改失败作文（1）" }));
 
-    expect(await screen.findByText("重新批改结束：已提交 1 篇。这次失败 1 篇。")).toBeVisible();
-    expect(screen.getByText("林晓：第 2 张图片读取失败，请重新上传后再分析")).toBeVisible();
+    expect(await screen.findByText("已提交 1 篇，后台处理中")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "全选当前结果" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "导出全部已复核" })).toBeEnabled();
+    expect(screen.queryByText(/提交失败/u)).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/analyze/status"))).toBe(false);
+  });
+
+  it("部分批次提交报错，仅重试请求失败的匹配项，跳过项和已入队项不受影响", async () => {
+    const failed = Array.from({ length: BATCH_REANALYSIS_LIMIT + 2 }, (_, i) => ({
+      ...review, id: `fail-${i}`, status: "failed", report: null, studentName: `测试${i}`,
+    }));
+    const commits: string[][] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/api/reviews?summary=1")) return json(failed);
+      if (url.endsWith("/preview")) {
+        const { reviewIds } = JSON.parse(String(init?.body)) as { reviewIds: string[] };
+        const skip = failed.at(-1)!.id;
+        return json({
+          matched: reviewIds.filter((id) => id !== skip).map((reviewId) => ({ reviewId, expectedRevision: 1 })),
+          skipped: reviewIds.includes(skip) ? [{ reviewId: skip, code: "ANALYSIS_ACTIVE", reason: "作文正在分析中" }] : [],
+        });
+      }
+      if (url.endsWith("/batch-reanalysis")) {
+        const { items } = JSON.parse(String(init?.body)) as { items: Array<{ reviewId: string }> };
+        commits.push(items.map(({ reviewId }) => reviewId));
+        if (commits.length === 2) return json({ message: "提交请求出错" }, false);
+        return json({ submitted: items.map(({ reviewId }) => ({ reviewId, jobId: `job-${reviewId}` })), skipped: [] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    const user = userEvent.setup();
+    render(<Home />);
+    await user.click(await screen.findByRole("button", { name: `一键重新批改失败作文（${failed.length}）` }));
+    expect(await screen.findByText(`已提交 ${BATCH_REANALYSIS_LIMIT} 篇，后台处理中，跳过 1 篇，提交失败 1 篇`)).toBeVisible();
+    expect(screen.getByText(`测试${BATCH_REANALYSIS_LIMIT}：提交请求出错`)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "重试提交失败的作文" }));
+    expect(await screen.findByText("已提交 1 篇，后台处理中")).toBeVisible();
+    expect(commits[2]).toEqual([failed[BATCH_REANALYSIS_LIMIT].id]);
   });
 
   it("存在分析中作文时，后台轮询只按 analyzing 的 ID 增量点查并原位合并结果", async () => {
@@ -1397,20 +1410,6 @@ describe("历史首页", () => {
           skipped: [],
         });
       }
-      if (url === "/api/reviews/preset-failed/analyze/status") {
-        return json({
-          job: {
-            id: "job-preset-1",
-            reviewId: "preset-failed",
-            status: "succeeded",
-            progressStage: "saving_result",
-            message: null,
-            detail: null,
-            createdAt: "2026-08-22T09:30:00.000Z",
-            finishedAt: "2026-08-22T09:31:00.000Z",
-          },
-        });
-      }
       throw new Error(`Unexpected request: ${url}`);
     });
 
@@ -1418,7 +1417,7 @@ describe("历史首页", () => {
     render(<Home />);
     expect(await screen.findByText("A- · 已生成逐段批改")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "一键重新批改失败作文（1）" }));
-    expect(await screen.findByText("重新批改结束：已提交 1 篇。")).toBeInTheDocument();
+    expect(await screen.findByText("已提交 1 篇，后台处理中")).toBeInTheDocument();
     expect(previewBodies[0]).toEqual({ reviewIds: ["preset-failed"], requireSavedFramework: false });
     expect(commitBodies[0]).toEqual({ items: [{ reviewId: "preset-failed", expectedRevision: 2 }] });
   });

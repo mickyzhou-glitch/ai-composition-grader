@@ -49,6 +49,7 @@ export interface ReviewView {
   expiresAt?: string | null;
   images: ReviewImageView[];
   annotations: Annotation[];
+  imageRevision?: number;
   ocr: PublicOcrView | null;
   reportStale: boolean;
   hasPdf: boolean;

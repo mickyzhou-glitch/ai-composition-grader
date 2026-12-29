@@ -347,7 +347,11 @@ export function BatchReviewPage() {
         return;
       }
       // 若另一标签页已更新该篇版本或审核状态，立即并发重取最新审核队列与待导出清单，并在「当前筛选可见队列」内对齐或切下一篇
-      if (loaded.revision !== current.revision || Boolean(loaded.teacherReviewedAt) || (loaded.status !== "ready_for_review" && loaded.status !== "exported")) {
+      const reviewable = !loaded.teacherReviewedAt && (
+        loaded.status === "ready_for_review" || loaded.status === "exported"
+        || (loaded.status === "failed" && loaded.report && !loaded.reportStale && loaded.ocr?.version === 2)
+      );
+      if (loaded.revision !== current.revision || !reviewable) {
         try {
           const pendingSeq = ++pendingExportSeqRef.current;
           setExportListLoading(false);
@@ -364,7 +368,7 @@ export function BatchReviewPage() {
             setReviewed(normalizePendingExportItems(refreshedPending));
           }
           const updatedItem = refreshedVisible.find(({ id }) => id === loaded.id);
-          if (updatedItem && !loaded.teacherReviewedAt && (loaded.status === "ready_for_review" || loaded.status === "exported")) {
+          if (updatedItem && reviewable) {
             if (updatedItem.revision === loaded.revision && (reviewRef.current?.id !== loaded.id || reviewRef.current?.revision !== loaded.revision)) {
               reviewRef.current = loaded;
               setReview(loaded);
@@ -916,6 +920,7 @@ export function BatchReviewPage() {
         </aside>
         <section className="batch-essay-pane">
           {loading || detailLoading ? <p className="loading-note" role="status">正在展开作文与批改报告…</p> : !activeId ? <div className="batch-empty"><h2>待审核队列已完成</h2><p>可以前往待导出清单核对并导出作文。</p></div> : currentReview ? <>
+            {currentReview.status === "failed" ? <p role="status">{currentReview.analysisFailure?.summary ?? "重新分析失败"} 当前展示上次的批改报告。</p> : null}
             <div className="batch-pane-heading"><div><p className="eyebrow">当前学生</p><h2>{currentReview.studentName || "未填写学生"}</h2></div><span>{currentReview.className || "未分类"} · {currentReview.config.title}</span></div>
             <div className="batch-essay-content">{currentReview.images.map((image, index) => <figure key={image.id}><img src={`/api/reviews/${encodeURIComponent(currentReview.id)}/files?imageId=${image.id}&variant=annotation`} alt={`学生作文原文第 ${index + 1} 页`} /><figcaption>原文第 {index + 1} 页</figcaption></figure>)}</div>
           </> : <div className="batch-empty"><h2>当前作文详情尚未加载成功</h2><p>请核对上方提示，或重新点击左侧学生重试。</p><button type="button" className="button button--quiet" onClick={retryCurrentDetail}>重新加载当前作文</button></div>}

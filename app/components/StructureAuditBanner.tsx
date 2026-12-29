@@ -1,10 +1,9 @@
-import type { StructureAudit } from "@/src/domain/structure-audit";
+import { bestStructureRound, type StructureAudit } from "@/src/domain/structure-audit";
 
 /** 范文结构复核自动返修后仍未通过时，提示老师逐段核对（分析结果照常保存）。 */
 export function StructureAuditBanner({ audit }: { audit: StructureAudit | undefined }) {
   if (!audit || audit.passed) return null;
-  const last = audit.rounds.at(-1);
-  const failing = last?.paragraphs.filter((item) => !item.pass) ?? [];
+  const failing = bestStructureRound(audit.rounds)?.paragraphs.filter((item) => !item.pass) ?? [];
   return (
     <div className="stale-report-banner" role="alert">
       <span>

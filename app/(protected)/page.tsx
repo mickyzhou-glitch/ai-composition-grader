@@ -31,7 +31,6 @@ import type {
   BatchReanalysisCommitResult,
   BatchReanalysisPreview,
   ClassRosterView,
-  PublicAnalysisJobView,
   ReviewHistoryStatsView,
   ReviewSummaryPageView,
   ReviewSummaryView,
@@ -39,8 +38,6 @@ import type {
 } from "../lib/types";
 import { BATCH_REANALYSIS_LIMIT } from "@/src/reanalysis/contracts";
 
-const REGRADE_POLL_INTERVAL_MS = 1_000;
-const REGRADE_POLL_DEADLINE_MS = 12 * 60_000;
 const ANALYZING_REFRESH_INTERVAL_MS = 4_000;
 export const HISTORY_PAGE_SIZE = 20;
 
@@ -129,40 +126,6 @@ function computePageFromSummaries(
   };
 }
 
-async function pollRegradeJob(
-  reviewId: string,
-  jobId: string,
-  signal: AbortSignal,
-): Promise<{ status: "succeeded" | "failed" | "running"; message: string | null }> {
-  const deadline = Date.now() + REGRADE_POLL_DEADLINE_MS;
-  while (Date.now() <= deadline && !signal.aborted) {
-    const payload = await apiFetch<{ job: PublicAnalysisJobView | null }>(
-      `/api/reviews/${encodeURIComponent(reviewId)}/analyze/status`,
-      { signal },
-    );
-    const job = payload.job;
-    if (
-      job?.id === jobId
-      && (job.status === "failed" || job.status === "succeeded" || job.status === "canceled")
-    ) {
-      return { status: job.status === "canceled" ? "failed" : job.status, message: job.message };
-    }
-    if (Date.now() + REGRADE_POLL_INTERVAL_MS > deadline || signal.aborted) break;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      }, REGRADE_POLL_INTERVAL_MS);
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-  }
-  return { status: "running", message: "等待这次分析结果超时" };
-}
-
 function reviewDate(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.valueOf())
@@ -218,7 +181,6 @@ export default function Home() {
     submitted: number;
     skipped: BatchReanalysisPreview["skipped"];
     failures: Array<{ reviewId: string; studentName: string; summary: string }>;
-    error: string;
   } | null>(null);
 
   const mountedRef = useRef(true);
@@ -309,14 +271,14 @@ export default function Home() {
   }, []);
 
   // 始终按调用时刻的最新筛选与页码刷新，绝不使用旧闭包覆盖用户刚刚切换的新班级/新筛选
-  const refreshLatest = useCallback(async () => {
+  const refreshLatest = useCallback(async (background = false) => {
     fetchControllerRef.current?.abort();
     const controller = new AbortController();
     fetchControllerRef.current = controller;
     const seq = ++requestSeqRef.current;
     const targetParams = latestQueryParamsRef.current;
     const url = buildSummaryUrl(targetParams);
-    setLoading(true);
+    if (!background) setLoading(true);
     setQueryError("");
     try {
       const raw = await apiFetch<ReviewSummaryPageView | ReviewView[]>(url, { signal: controller.signal });
@@ -324,7 +286,8 @@ export default function Home() {
       ingestPayload(raw, targetParams);
     } catch (caught) {
       if (!mountedRef.current || seq !== requestSeqRef.current || (caught instanceof DOMException && caught.name === "AbortError")) return;
-      setQueryError(errorMessage(caught));
+      if (background) setActionError(errorMessage(caught));
+      else setQueryError(errorMessage(caught));
     } finally {
       if (mountedRef.current && seq === requestSeqRef.current) {
         setLoading(false);
@@ -440,6 +403,8 @@ export default function Home() {
   const backfillPendingCount = isQuerySettled ? (summaryPage.summaryBackfillPending ?? 0) : 0;
   const exportableReviewedIds = isQuerySettled && backfillPendingCount === 0 ? summaryPage.exportableReviewedIds : [];
   const failedInView = isQuerySettled ? summaryPage.matchingFailed : [];
+  const retryIds = new Set(failedRegrade?.failures.map(({ reviewId }) => reviewId));
+  const retryTargets = failedInView.filter(({ id }) => retryIds.has(id));
   const totalPages = Math.max(1, Math.ceil(summaryPage.totalFiltered / summaryPage.pageSize));
 
   const selectedVisibleCount = visibleReviews.filter(({ id }) => selectedReviewIds.has(id)).length;
@@ -777,7 +742,7 @@ export default function Home() {
         selectedReviewIdsRef.current = next;
         return next;
       });
-      await refreshLatest();
+      void refreshLatest(true);
     } catch (caught) {
       setReanalysisError(errorMessage(caught));
     } finally {
@@ -785,31 +750,32 @@ export default function Home() {
     }
   }
 
-  async function regradeFailed() {
-    if (!isQuerySettled || failedInView.length === 0 || reanalysisBusy || batchExporting || exporting) return;
-    const ids = failedInView.map(({ id }) => id);
-    const names = new Map(failedInView.map((item) => [item.id, item.studentName || "未填写"]));
-    const chunks = chunkItems(ids);
+  async function regradeFailed(targets = failedInView) {
+    if (!isQuerySettled || targets.length === 0 || reanalysisBusy || batchExporting || exporting) return;
+    const ids = targets.map(({ id }) => id);
+    const names = new Map(targets.map((item) => [item.id, item.studentName || "未填写"]));
     const skipped: BatchReanalysisPreview["skipped"] = [];
     const failures: Array<{ reviewId: string; studentName: string; summary: string }> = [];
-    const submittedJobs: Array<{ reviewId: string; jobId: string }> = [];
     let submitted = 0;
     let completed = 0;
-    regradeControllerRef.current?.abort();
     const regradeController = new AbortController();
     regradeControllerRef.current = regradeController;
-    setFailedRegrade({ running: true, completed: 0, total: ids.length, submitted: 0, skipped: [], failures: [], error: "" });
+    setFailedRegrade({ running: true, completed, total: ids.length, submitted, skipped: [], failures: [] });
     setActionError("");
-    try {
-      for (const chunk of chunks) {
+    for (const chunk of chunkItems(ids)) {
+      let pending: string[] = [];
+      try {
         const preview = await apiFetch<BatchReanalysisPreview>("/api/reviews/batch-reanalysis/preview", {
+          signal: regradeController.signal,
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ reviewIds: chunk, requireSavedFramework: false }),
         });
         skipped.push(...preview.skipped);
+        pending = preview.matched.map(({ reviewId }) => reviewId);
         if (preview.matched.length > 0) {
           const result = await apiFetch<BatchReanalysisCommitResult>("/api/reviews/batch-reanalysis", {
+            signal: regradeController.signal,
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
@@ -825,7 +791,6 @@ export default function Home() {
           });
           submitted += result.submitted.length;
           skipped.push(...result.skipped);
-          submittedJobs.push(...result.submitted.map(({ reviewId, jobId }) => ({ reviewId, jobId })));
           const submittedIds = new Set(result.submitted.map(({ reviewId }) => reviewId));
           setSelectedReviewIds((current) => {
             const next = new Set(current);
@@ -834,67 +799,22 @@ export default function Home() {
             return next;
           });
         }
-        completed += chunk.length;
-        setFailedRegrade({
-          running: true,
-          completed,
-          total: ids.length,
-          submitted,
-          skipped: [...skipped],
-          failures: [],
-          error: "",
-        });
-      }
-      const pollConcurrency = Math.min(4, Math.max(1, submittedJobs.length));
-      const pollOutcomes = new Array<{ status: "succeeded" | "failed" | "running"; message?: string | null }>(submittedJobs.length);
-      let nextPollIndex = 0;
-      await Promise.all(
-        Array.from({ length: pollConcurrency }, async () => {
-          while (nextPollIndex < submittedJobs.length && !regradeController.signal.aborted) {
-            const index = nextPollIndex;
-            nextPollIndex += 1;
-            const item = submittedJobs[index]!;
-            pollOutcomes[index] = await pollRegradeJob(item.reviewId, item.jobId, regradeController.signal);
-          }
-        }),
-      );
-      if (!mountedRef.current || regradeController.signal.aborted) return;
-      submittedJobs.forEach((item, index) => {
-        const outcome = pollOutcomes[index];
-        if (outcome && (outcome.status === "failed" || outcome.status === "running")) {
-          failures.push({
-            reviewId: item.reviewId,
-            studentName: names.get(item.reviewId) ?? "未填写",
-            summary: outcome.message ?? "分析失败，请重新分析",
-          });
+      } catch (caught) {
+        if (regradeController.signal.aborted) return;
+        if (!pending.length) setActionError(`有作文预览失败，未提交，请重试。${errorMessage(caught)}`);
+        for (const reviewId of pending) {
+          failures.push({ reviewId, studentName: names.get(reviewId) ?? "未填写", summary: errorMessage(caught) });
         }
-      });
-      await refreshLatest();
-      setFailedRegrade({
-        running: false,
-        completed: ids.length,
-        total: ids.length,
-        submitted,
-        skipped,
-        failures,
-        error: "",
-      });
-    } catch (caught) {
-      if (!mountedRef.current || regradeController.signal.aborted) return;
-      setFailedRegrade({
-        running: false,
-        completed,
-        total: ids.length,
-        submitted,
-        skipped,
-        failures,
-        error: errorMessage(caught),
-      });
-    } finally {
-      if (regradeControllerRef.current === regradeController) {
-        regradeControllerRef.current = null;
       }
+      if (regradeController.signal.aborted) return;
+      completed += chunk.length;
+      setFailedRegrade({
+        running: completed < ids.length, completed, total: ids.length, submitted,
+        skipped: [...skipped], failures: [...failures],
+      });
     }
+    regradeControllerRef.current = null;
+    void refreshLatest(true);
   }
 
   function closeBatchReanalysis() {
@@ -985,15 +905,19 @@ export default function Home() {
                 {selectedReviewIds.size > BATCH_REANALYSIS_LIMIT ? <span className="history-limit-note" role="status">每次最多重新分析 {BATCH_REANALYSIS_LIMIT} 篇</span> : null}
                 {failedRegrade?.running ? <p className="history-limit-note" role="status">正在重新批改失败作文，已处理 {failedRegrade.completed} / {failedRegrade.total} 篇</p> : null}
                 {failedRegrade && !failedRegrade.running ? <div className="history-limit-note" role="status">
-                  <p>{failedRegrade.error
-                    ? `重新批改中断：已提交 ${failedRegrade.submitted} 篇。${failedRegrade.error}`
-                    : `重新批改结束：已提交 ${failedRegrade.submitted} 篇${failedRegrade.skipped.length > 0 ? `，跳过 ${failedRegrade.skipped.length} 篇` : "。"}${failedRegrade.failures.length > 0 ? `这次失败 ${failedRegrade.failures.length} 篇。` : ""}`}</p>
+                  <p>已提交 {failedRegrade.submitted} 篇{failedRegrade.submitted > 0 ? "，后台处理中" : ""}
+                    {failedRegrade.skipped.length > 0 ? `，跳过 ${failedRegrade.skipped.length} 篇` : ""}
+                    {failedRegrade.failures.length > 0 ? `，提交失败 ${failedRegrade.failures.length} 篇` : ""}</p>
                   {failedRegrade.skipped.length > 0 ? <ul>
                     {failedRegrade.skipped.map((item) => <li key={`${item.reviewId}:${item.code}`}>{item.studentName ? `${item.studentName}：` : ""}{item.reason}</li>)}
                   </ul> : null}
-                  {failedRegrade.failures.length > 0 ? <ul>
-                    {failedRegrade.failures.map((item) => <li key={item.reviewId}>{item.studentName}：{item.summary}</li>)}
-                  </ul> : null}
+                  {failedRegrade.failures.length > 0 ? <>
+                    <ul>{failedRegrade.failures.map((item) => <li key={item.reviewId}>{item.studentName}：{item.summary}</li>)}</ul>
+                    <button className="button button--quiet" type="button"
+                      disabled={retryTargets.length === 0 || reanalysisBusy || batchExporting || exporting !== null}
+                      onClick={() => void regradeFailed(retryTargets)}
+                    >重试提交失败的作文</button>
+                  </> : null}
                 </div> : null}
               </div>
             ) : null}
@@ -1010,7 +934,7 @@ export default function Home() {
             onSelectTitle={changeTitleFilter}
             onOpenRosterDialog={openRosterDialog}
           />
-          {queryError ? <ErrorBanner message={queryError} onRetry={refreshLatest} /> : null}
+          {queryError ? <ErrorBanner message={queryError} onRetry={() => void refreshLatest()} /> : null}
           {actionError ? <ErrorBanner message={actionError} /> : null}
           {loading ? <p className="loading-note" role="status">正在翻阅批改记录…</p> : null}
           {!loading && !queryError && totalCount === 0 ? (

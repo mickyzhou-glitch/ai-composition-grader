@@ -94,7 +94,7 @@ describe("BatchReanalysisDialog", () => {
       }}
     />);
 
-    expect(screen.getByRole("status")).toHaveTextContent("已提交 1 篇重新分析任务，1 篇保留选择");
+    expect(screen.getByRole("status")).toHaveTextContent("已提交 1 篇，后台处理中，1 篇保留选择");
     expect(screen.getByText("作文已更新，请重新预览")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "完成" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();

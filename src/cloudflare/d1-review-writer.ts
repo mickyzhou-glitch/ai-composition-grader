@@ -437,7 +437,8 @@ export class D1ReviewWriter {
           pdf_filename = NULL, pdf_path = NULL, pdf_revision = NULL, exported_at = NULL
         WHERE id = ? AND owner_id = ? AND deleting_at IS NULL
           AND revision = ? AND report IS NOT NULL
-          AND status IN ('ready_for_review', 'exported')
+          AND analysis_run_id IS NULL
+          AND status IN ('ready_for_review', 'exported'${paragraphReport ? ", 'failed'" : ""})
           ${paragraphReport ? `
           AND json_extract(ocr_checkpoint, '$.version') = 2
           AND json_extract(ocr_checkpoint, '$.sourceRevision') = image_revision
@@ -568,7 +569,9 @@ export class D1ReviewWriter {
       UPDATE reviews SET status = 'exported', exported_at = COALESCE(exported_at, ?), updated_at = ?,
         ocr_revision_cached = ?, export_ready_version = ?, export_blocked_reason = NULL, summary_state_key = ?
       WHERE id = ? AND owner_id = ? AND deleting_at IS NULL AND revision = ?
+        AND analysis_run_id IS NULL
         AND teacher_reviewed_at IS NOT NULL AND report IS NOT NULL
+        AND json_extract(ocr_checkpoint, '$.sourceRevision') = image_revision
         AND json_extract(ocr_checkpoint, '$.version') = 2
         AND report_ocr_revision = json_extract(ocr_checkpoint, '$.ocrRevision')
     `).bind(now, now, cachedOcrRevision, readyVersion, exportedStateKey, reviewId, ownerId, current.revision).run();

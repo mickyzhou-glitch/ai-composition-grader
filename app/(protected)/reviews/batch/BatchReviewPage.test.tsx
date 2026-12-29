@@ -151,6 +151,22 @@ function mockReviewApi(
 }
 
 describe("BatchReviewPage", () => {
+  it("重分析失败但原文仍匹配时可直接审核旧报告", async () => {
+    const item = { ...queueItem("review-1", "测试", 1), status: "failed" };
+    const fetchMock = mockReviewApi([item], { currentReport: paragraphReport });
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) => String(input) === "/api/reviews/review-1"
+      ? Promise.resolve(Response.json({ ok: true, data: {
+        ...detail(item.id, item.studentName, item.revision, paragraphReport),
+        status: "failed", analysisFailure: { summary: "本次重新识别失败" },
+      } })) : original(input, init));
+    const user = userEvent.setup();
+    render(<BatchReviewPage />);
+    expect(await screen.findByText(/本次重新识别失败.*上次的批改报告/u)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "审核通过并进入下一篇" }));
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/teacher-review"))).toBe(true);
+  });
+
   it("退回弹窗仅追加同题已通过规则，保留原文并可手改", async () => {
     const fetchMock = mockReviewApi([queueItem("review-1", "张小明", 1)]);
     const originalFetch = fetchMock.getMockImplementation()!;

@@ -71,6 +71,7 @@ import {
 import { z, ZodError } from "zod";
 
 const editOcrParagraphsSchema = z.object({
+  expectedImageRevision: z.number().int().nonnegative().optional(),
   expectedOcrRevision: z.number().int().nonnegative(),
   paragraphs: z.array(z.object({
     paragraphId: z.string().regex(/^paragraph-[1-9]\d*$/u),
@@ -1286,6 +1287,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
           reviewId,
           body.expectedOcrRevision,
           body.paragraphs,
+          body.expectedImageRevision,
         );
         const review = await new D1ReviewReader(env.DB).get(user.id, reviewId);
         if (!review) return apiError("REVIEW_NOT_FOUND", "批改记录不存在", 404);
@@ -1642,8 +1644,11 @@ const worker = {
             return loadInlineAiImageUrls(env.FILES, images);
           }),
           recognize: (imageUrls) => logStep("recognize", () => vision.recognize({ imageUrls })),
-          saveRecognized: (ownerId, reviewId, sourceRevision, result) =>
-            logStep("save_ocr", () => ocr.saveRecognized(ownerId, reviewId, sourceRevision, result, job.id)),
+          saveRecognized: (ownerId, reviewId, sourceRevision, result) => {
+            // 不可读结果不能先落盘，否则旧报告会立即失去对应的识别原文。
+            if (job.report && result.pages.some((page) => !page.readable)) throw new Error("OCR_UNREADABLE");
+            return logStep("save_ocr", () => ocr.saveRecognized(ownerId, reviewId, sourceRevision, result, job.id));
+          },
           analyzeText: (input) => logStep("generate_review", () => content.analyzeText(input)),
           updateStage: async (jobId, stage) => {
             const result = await env.DB.prepare(
@@ -1653,8 +1658,10 @@ const worker = {
             console.info(JSON.stringify({ event: "analysis_stage", jobId, stage, elapsedMs: Date.now() - startedAt }));
           },
           saveResult: (currentJob, result) => logStep("save_result", () => savePipelineResult(env.DB, currentJob, result)),
-          saveUnreadable: (currentJob, checkpoint) =>
-            logStep("save_unreadable", () => saveUnreadableResult(env.DB, currentJob, checkpoint.ocrRevision)),
+          saveUnreadable: (currentJob, checkpoint) => {
+            if (job.report) throw new Error("OCR_UNREADABLE");
+            return logStep("save_unreadable", () => saveUnreadableResult(env.DB, currentJob, checkpoint.ocrRevision));
+          },
         });
         let heartbeatStopped = false;
         let heartbeatInFlight: Promise<unknown> | null = null;
@@ -1796,13 +1803,13 @@ export async function saveUnreadableResult(
   const now = Date.now();
   const outcomes = await database.batch([
     database.prepare(`
-      UPDATE reviews SET status = 'needs_better_images', report = NULL, report_ocr_revision = NULL,
+      UPDATE reviews SET status = 'needs_better_images', report_ocr_revision = NULL,
         has_report = 0, summary_grade = NULL, summary_is_legacy = 0, summary_diagnostics = NULL,
         ocr_revision_cached = ?, export_ready_version = NULL,
         export_blocked_reason = '批改报告尚未完成',
         summary_state_key = CASE WHEN summary_title IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(CAST(? AS INTEGER) AS TEXT) || ':-1:needs_better_images:' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)) END,
         analysis_run_id = NULL, updated_at = ?
-      WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND image_revision = ?
+      WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND image_revision = ? AND report IS NULL
         AND json_extract(ocr_checkpoint, '$.ocrRevision') = ?
         AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running')
     `).bind(ocrRevision, ocrRevision, now, job.reviewId, job.ownerId, job.id, job.imageRevision, ocrRevision, job.id),
@@ -1810,7 +1817,7 @@ export async function saveUnreadableResult(
       UPDATE analysis_jobs SET status = 'succeeded', progress_stage = 'saving_result', lease_expires_at = NULL, finished_at = ?
       WHERE id = ? AND status = 'running' AND EXISTS (
         SELECT 1 FROM reviews WHERE id = ? AND owner_id = ? AND analysis_run_id IS NULL
-          AND image_revision = ? AND status = 'needs_better_images'
+          AND image_revision = ? AND report IS NULL AND status = 'needs_better_images'
       )
     `).bind(now, job.id, job.reviewId, job.ownerId, job.imageRevision),
   ]);

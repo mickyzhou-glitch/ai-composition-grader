@@ -1,9 +1,12 @@
 // @vitest-environment node
 import { composeReviewGuidance } from "../grading-opinions/review-guidance";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { d1Shim, migratedDatabase } from "../../test/d1-sqlite-shim";
-import { savePipelineResult } from "../../worker/index";
+import worker, { savePipelineResult } from "../../worker/index";
+import { VisionOcrAdapter } from "../ai/vision-ocr-adapter";
+import { D1AnalysisJobs } from "./d1-analysis-jobs";
+import { sessionTokenHashFromRequest } from "./worker-auth-routes";
 import { D1ImageWriter } from "./d1-image-writer";
 import { D1OcrCheckpointRepository } from "./d1-ocr-checkpoint";
 import { D1Reanalysis } from "./d1-reanalysis";
@@ -1108,5 +1111,142 @@ describe("D1ReviewReader", () => {
     } finally {
       sqlite.close();
     }
+  });
+});
+
+describe("重新分析与旧报告保护", () => {
+  const image = { originalName: "page.jpg", mimeType: "image/jpeg" as const, width: 1200, height: 1600, path: "images/page.jpg" };
+  const text = "老师修正后的第一段。";
+  const block = { text, x: 0.1, y: 0.2, width: 0.5, height: 0.08 };
+  const page = { pageIndex: 0, text, readable: true, warnings: [], blocks: [block] };
+  const recognized = {
+    pages: [page],
+    paragraphs: [{ paragraphIndex: 0, text, segments: [{ pageIndex: 0, ...block }] }],
+  };
+  const unreadable = { ...recognized, pages: [{ ...page, readable: false, warnings: ["请重拍"] }] };
+  let sqlite: ReturnType<typeof migratedDatabase>;
+
+  afterEach(() => {
+    sqlite.close();
+    vi.restoreAllMocks();
+  });
+
+  async function setup() {
+    sqlite = migratedDatabase();
+    const db = d1Shim(sqlite);
+    const writer = new D1ReviewWriter(db);
+    const images = new D1ImageWriter(db);
+    const reader = new D1ReviewReader(db);
+    const ocr = new D1OcrCheckpointRepository(db);
+    const jobs = new D1AnalysisJobs(db);
+    const created = await writer.create("u1", { config: JSON.parse(config), studentName: "测试" });
+    const id = created.id;
+    const { revision } = await images.replace("u1", id, created.revision, [image], true);
+    const enqueue = async () => {
+      const { job } = await jobs.enqueue("u1", id, { mode: "full" });
+      return (job as { id: string }).id;
+    };
+    const consume = async (jobId: string) => {
+      const ack = vi.fn();
+      const get = async () => ({ arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff]).buffer });
+      await worker.queue({ messages: [{ body: { jobId }, ack, retry: vi.fn() }] } as never,
+        { DB: db, FILES: { get } } as never);
+      expect(ack).toHaveBeenCalledOnce();
+    };
+    return { writer, reader, images, ocr, jobs, db, id, revision, enqueue, consume };
+  }
+
+  it("全量识别原子递增并同步摘要，PATCH 拒绝过期、分析中和换图后的请求，兼容旧页面", async () => {
+    const { db, id, revision, ocr, images, enqueue } = await setup();
+    const headers = { cookie: "__Host-zuowen_session=ocr-test", "content-type": "application/json" };
+    const url = `https://grader.workers.dev/api/reviews/${id}/ocr`;
+    const hash = await sessionTokenHashFromRequest(new Request(url, { headers }));
+    sqlite.prepare("INSERT INTO sessions (id, user_id, token_hash, last_seen_at, expires_at, created_at) VALUES ('s', 'u1', ?, ?, ?, ?)")
+      .run(hash, Date.now(), Date.now() + 60_000, Date.now());
+    const patch = (expectedOcrRevision: number, expectedImageRevision?: number) =>
+      worker.fetch(new Request(url, { method: "PATCH", headers, body: JSON.stringify({
+        expectedOcrRevision, expectedImageRevision, paragraphs: [{ paragraphId: "paragraph-1", text: "教师修订。" }],
+      }) }), { DB: db } as never);
+
+    expect((await ocr.saveRecognized("u1", id, 1, recognized)).ocrRevision).toBe(0);
+    expect((await ocr.saveRecognized("u1", id, 1, recognized)).ocrRevision).toBe(1);
+    sqlite.prepare("UPDATE reviews SET ocr_revision_cached = NULL WHERE id = ?").run(id);
+    expect((await ocr.saveRecognized("u1", id, 1, recognized)).ocrRevision).toBe(2);
+    expect(sqlite.prepare("SELECT ocr_revision_cached, summary_state_key FROM reviews WHERE id = ?").get(id))
+      .toEqual({ ocr_revision_cached: 2, summary_state_key: `${revision}:1:2:-1:draft:-1` });
+    expect((await patch(0, 1)).status).toBe(409);
+    const legacy = await patch(2);
+    expect(legacy.status).toBe(200);
+    expect(await legacy.json()).toMatchObject({ data: { imageRevision: 1, ocr: { ocrRevision: 3 } } });
+    expect((await ocr.saveRecognized("u1", id, 1, recognized)).ocrRevision).toBe(4);
+    await enqueue();
+    expect((await patch(4, 1)).status).toBe(409);
+    await images.replace("u1", id, revision, [image], true);
+    expect((await patch(0, 1)).status).toBe(409);
+    await ocr.saveRecognized("u1", id, 2, recognized);
+    expect((await patch(0, 1)).status).toBe(409);
+    expect((await patch(0, 2)).status).toBe(200);
+  });
+
+  it.each(["识别失败", "图片不可读", "原文已变"])("%s 后仅原文匹配的旧报告可以再次审核并导出", async (scenario) => {
+    const { db, id, revision, writer, reader, ocr, jobs, enqueue, consume } = await setup();
+    const initial = await enqueue();
+    sqlite.prepare("UPDATE analysis_jobs SET status = 'running', created_at = 1 WHERE id = ?").run(initial);
+    await ocr.saveRecognized("u1", id, 1, recognized, initial);
+    const report = JSON.parse(paragraphReport);
+    await savePipelineResult(db, {
+      id: initial, reviewId: id, ownerId: "u1", mode: "full", imageRevision: 1, config: JSON.parse(config),
+    }, { report, annotations: [], ocrRevision: 0 });
+    const approve = (expectedRevision: number) => writer.completeTeacherReview("u1", id, {
+      expectedRevision, studentName: "测试", report: { ...report, personalizedComment: "教师手工修改。" }, annotations: [],
+    });
+    await approve(revision + 1);
+    expect(await writer.markExported("u1", id)).toBe(true);
+    // 即使旧审核时间仍在，活跃任务也不能被旧页面抢占或标为已导出。
+    if (scenario === "识别失败") {
+      sqlite.prepare("UPDATE reviews SET analysis_run_id = 'active' WHERE id = ?").run(id);
+      await expect(approve(revision + 2)).rejects.toMatchObject({ name: "RevisionConflictError" });
+      expect(await reader.checkExportable("u1", [{ id, revision: revision + 2 }])).toBe(false);
+      expect(await writer.markExported("u1", id)).toBe(false);
+      sqlite.prepare("UPDATE reviews SET analysis_run_id = NULL WHERE id = ?").run(id);
+    }
+    const snapshot = () => sqlite.prepare("SELECT report, ocr_checkpoint, report_ocr_revision FROM reviews WHERE id = ?").get(id);
+    const before = snapshot();
+    if (scenario === "原文已变") {
+      await ocr.editParagraphTexts("u1", id, 0, [{ paragraphId: "paragraph-1", text: "已变化。" }]);
+    }
+    const jobId = await enqueue();
+    expect(sqlite.prepare("SELECT teacher_reviewed_at FROM reviews WHERE id = ?").get(id)).toEqual({ teacher_reviewed_at: null });
+    await expect(approve(revision + 2)).rejects.toMatchObject({ name: "RevisionConflictError" });
+    expect(await writer.markExported("u1", id)).toBe(false);
+    const vision = vi.spyOn(VisionOcrAdapter.prototype, "recognize");
+    if (scenario === "图片不可读") vision.mockResolvedValue(unreadable);
+    else vision.mockRejectedValue(new Error("AI_REQUEST_FAILED"));
+    await consume(jobId);
+    expect(vision).toHaveBeenCalledOnce();
+    expect(await jobs.latest("u1", id)).toMatchObject({ id: jobId, status: "failed" });
+    expect(await reader.get("u1", id)).toMatchObject({ status: "failed", reportStale: scenario === "原文已变" });
+    if (scenario === "原文已变") {
+      expect(await reader.queue("u1")).toEqual([]);
+      await expect(approve(revision + 2)).rejects.toMatchObject({ name: "RevisionConflictError" });
+      expect(await writer.markExported("u1", id)).toBe(false);
+      return;
+    }
+    if (scenario === "图片不可读") expect(await jobs.latest("u1", id)).toMatchObject({ message: expect.stringContaining("重拍") });
+    expect(snapshot()).toEqual(before);
+    expect(await reader.queue("u1")).toMatchObject([{ id, status: "failed" }]);
+    await approve(revision + 2);
+    expect(await reader.checkExportable("u1", [{ id, revision: revision + 3 }])).toBe(true);
+    expect(await writer.markExported("u1", id)).toBe(true);
+  });
+
+  it("首次识别不可读仍写入检查点并提示重拍", async () => {
+    const { id, reader, jobs, enqueue, consume } = await setup();
+    vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockResolvedValue(unreadable);
+    await consume(await enqueue());
+    expect(await jobs.latest("u1", id)).toMatchObject({ status: "succeeded" });
+    expect(await reader.get("u1", id)).toMatchObject({
+      status: "needs_better_images", report: null, ocr: { pages: [{ readable: false }] },
+    });
   });
 });

@@ -479,6 +479,29 @@ describe("复核页", () => {
     expect(screen.getByText("查看原始信息")).toBeInTheDocument();
   });
 
+  it("同页从 OCR v2 版本 0 重新分析后，编辑器立即切换到新版原文", async () => {
+    const initial = { ...paragraphReview, imageRevision: 3, ocr: { ...review.ocr, ocrRevision: 0 } };
+    const latest = {
+      ...initial, revision: initial.revision + 1,
+      ocr: { ...review.ocr, paragraphs: [{ ...review.ocr.paragraphs[0], text: "重新识别的原文。" }] },
+    };
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => json(initial))
+      .mockImplementationOnce(() => json({ job: null }))
+      .mockImplementationOnce(() => json({ id: "job-2", status: "queued", progressStage: "queued" }))
+      .mockImplementationOnce(() => json({ job: { id: "job-2", status: "succeeded", progressStage: "saving_result" } }))
+      .mockImplementationOnce(() => json(latest));
+    const user = userEvent.setup();
+    render(<ReviewPage />);
+    await user.click(await screen.findByRole("tab", { name: "识别原文" }));
+    expect(screen.getByLabelText("第 1 段识别原文")).toHaveValue("我为自己鼓掌。");
+    await user.click(screen.getByRole("button", { name: "重新分析" }));
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({ mode: "full" });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(await screen.findByDisplayValue("重新识别的原文。")).toBeVisible();
+    expect(screen.getByRole("button", { name: "保存识别原文" })).toBeDisabled();
+  });
+
   it("识别原文保存后保留旧报告并提示重新生成", async () => {
     const staleReview = {
       ...review,
@@ -489,8 +512,8 @@ describe("复核页", () => {
       },
       reportStale: true,
     };
-    vi.spyOn(globalThis, "fetch")
-      .mockImplementationOnce(() => json(review))
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => json({ ...review, imageRevision: 3 }))
       .mockImplementationOnce(() => json({ job: null }))
       .mockImplementationOnce(() => json(staleReview));
     const user = userEvent.setup();
@@ -503,6 +526,9 @@ describe("复核页", () => {
     await user.click(screen.getByRole("button", { name: "保存识别原文" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("批改报告基于旧版识别原文");
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({
+      expectedOcrRevision: 1, expectedImageRevision: 3,
+    });
     await user.click(screen.getByRole("tab", { name: "批改报告" }));
     expect(screen.getByLabelText("优点一")).toHaveValue("真诚");
   });

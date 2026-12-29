@@ -623,7 +623,13 @@ export class D1ReviewReader {
         AND deleting_at IS NULL
         AND teacher_reviewed_at IS NULL
         AND report IS NOT NULL
-        AND status IN ('ready_for_review', 'exported')
+        AND analysis_run_id IS NULL
+        AND (
+          status IN ('ready_for_review', 'exported')
+          OR (status = 'failed' AND json_valid(ocr_checkpoint)
+              AND json_extract(ocr_checkpoint, '$.version') = 2
+              AND json_extract(ocr_checkpoint, '$.sourceRevision') = image_revision)
+        )
         AND (
           ocr_checkpoint IS NULL
           OR report_ocr_revision = json_extract(ocr_checkpoint, '$.ocrRevision')
@@ -651,6 +657,7 @@ export class D1ReviewReader {
       FROM reviews
       WHERE owner_id = ?
         AND deleting_at IS NULL
+        AND analysis_run_id IS NULL
         AND (${requestedPairs})
     `).bind(ownerId, ...entries.flatMap(({ id, revision }) => [id, revision])).all<{
       id: string;
@@ -892,7 +899,7 @@ export class D1ReviewReader {
     const effectiveTeacherGuidance = composeReviewGuidance(teacherGuidance, standingRules, essayHistory);
     return {
       id: review.id, status: reviewStatusSchema.parse(review.status), studentName: review.student_name, className: review.class_name ?? "", config, report,
-      revision: review.revision, createdAt: date(review.created_at), updatedAt: date(review.updated_at),
+      revision: review.revision, imageRevision: review.image_revision, createdAt: date(review.created_at), updatedAt: date(review.updated_at),
       teacherReviewedAt: date(review.teacher_reviewed_at),
       rejectionReason: review.rejection_reason,
       rejectionChangeRequest: review.rejection_change_request,

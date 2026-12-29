@@ -49,3 +49,14 @@ export type StructureAuditElement = z.infer<typeof structureAuditElementSchema>;
 export type StructureAuditParagraph = z.infer<typeof structureAuditParagraphSchema>;
 export type StructureAuditRound = z.infer<typeof structureAuditRoundSchema>;
 export type StructureAudit = z.infer<typeof structureAuditSchema>;
+
+/** 未通过条目总数，用于在多轮返修中挑出最接近合格的版本。 */
+export function structureFailureCount(round: StructureAuditRound): number {
+  return round.paragraphs.reduce((sum, item) => sum + item.failures.length, 0);
+}
+
+/** 返修后保留失败条目最少的一轮，并列时保留最早的一轮。 */
+export function bestStructureRound(rounds: readonly StructureAuditRound[]): StructureAuditRound | undefined {
+  return rounds.reduce<StructureAuditRound | undefined>((best, round) =>
+    !best || structureFailureCount(round) < structureFailureCount(best) ? round : best, undefined);
+}

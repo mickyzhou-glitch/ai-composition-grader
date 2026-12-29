@@ -306,10 +306,7 @@ export function structureRepairFeedback(
   });
 }
 
-/** 未通过条目总数，用于在多轮返修中挑出最接近合格的版本。 */
-export function structureFailureCount(round: StructureAuditRound): number {
-  return round.paragraphs.reduce((sum, item) => sum + item.failures.length, 0);
-}
+export { structureFailureCount } from "../domain/structure-audit";
 
 export function structureAuditPrompt(tasks: readonly StructureTask[], guidanceRule: string, allowSuperseded: boolean): string {
   return [
