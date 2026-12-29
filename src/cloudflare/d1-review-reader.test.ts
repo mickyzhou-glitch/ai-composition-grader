@@ -1658,18 +1658,29 @@ describe("重新分析与旧报告保护", () => {
       expect(combo.exportableReviewedIds).toEqual(["r-c1-titled"]);
       expect(combo.titleSubmissions?.map((item) => item.id)).toEqual(["r-c1-titled"]);
 
+      const explainPlan = (query: { sql: string; params: unknown[] } | undefined, label: string): string => {
+        expect(query, `expected captured SQL for ${label}`).toBeDefined();
+        const plan = localSqlite.prepare(`EXPLAIN QUERY PLAN ${query!.sql}`).all(...query!.params) as Array<{ detail: string }>;
+        return plan.map((row) => row.detail).join(" | ");
+      };
+
       const comboQueries = capturedQueries.filter(
         ({ sql }) => sql.includes("class_name = ?") && sql.includes("summary_title = ?"),
       );
-      // Count + exportable + titleSubmissions + page list = 4 queries (plus matchingFailed = 5 when statusFilter === "")
-      expect(comboQueries.length).toBeGreaterThanOrEqual(4);
-      for (const { sql, params } of comboQueries) {
-        const plan = localSqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
-        const planText = plan.map((row) => row.detail).join(" | ");
-        expect(planText).toContain("reviews_owner_class_title_updated_idx");
+      // 逐条断言 5 条组合筛选查询（可导出、计数、匹配失败、交齐比对、分页列表）各自命中 0016 三列复合索引
+      expect(comboQueries).toHaveLength(5);
+      const comboNamed = {
+        exportable: comboQueries.find(({ sql }) => sql.includes("export_ready_version =")),
+        totalFiltered: comboQueries.find(({ sql }) => sql.includes("COUNT(*) AS total_filtered")),
+        matchingFailed: comboQueries.find(({ sql }) => sql.includes("AND status = 'failed'")),
+        titleSubmissions: comboQueries.find(({ sql }) => sql.includes("LIMIT 1001")),
+        pageList: comboQueries.find(({ sql }) => sql.includes("LIMIT ? OFFSET ?")),
+      };
+      for (const [label, query] of Object.entries(comboNamed)) {
+        expect(explainPlan(query, `combo:${label}`)).toContain("reviews_owner_class_title_updated_idx");
       }
 
-      // 2. 仅非空题目（不限班级）：验证命中 reviews_owner_title_updated_idx
+      // 2. 仅非空题目（不限班级）：逐条验证 5 条查询命中 reviews_owner_title_updated_idx
       capturedQueries.length = 0;
       const titleOnly = await reader.summaryPage("u1", {
         classFilter: null,
@@ -1683,10 +1694,16 @@ describe("重新分析与旧报告保护", () => {
       const titleOnlyQueries = capturedQueries.filter(
         ({ sql }) => !sql.includes("class_name = ?") && sql.includes("summary_title = ?"),
       );
-      expect(titleOnlyQueries.length).toBeGreaterThanOrEqual(4);
-      for (const { sql, params } of titleOnlyQueries) {
-        const plan = localSqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
-        expect(plan.map((row) => row.detail).join(" | ")).toContain("reviews_owner_title_updated_idx");
+      expect(titleOnlyQueries).toHaveLength(5);
+      const titleOnlyNamed = {
+        exportable: titleOnlyQueries.find(({ sql }) => sql.includes("export_ready_version =")),
+        totalFiltered: titleOnlyQueries.find(({ sql }) => sql.includes("COUNT(*) AS total_filtered")),
+        matchingFailed: titleOnlyQueries.find(({ sql }) => sql.includes("AND status = 'failed'")),
+        titleSubmissions: titleOnlyQueries.find(({ sql }) => sql.includes("LIMIT 1001")),
+        pageList: titleOnlyQueries.find(({ sql }) => sql.includes("LIMIT ? OFFSET ?")),
+      };
+      for (const [label, query] of Object.entries(titleOnlyNamed)) {
+        expect(explainPlan(query, `titleOnly:${label}`)).toContain("reviews_owner_title_updated_idx");
       }
 
       // 3. 空班级 × 非空题目

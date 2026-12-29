@@ -21,30 +21,43 @@ export function d1Shim(db: Database.Database): D1Database {
   const statement = (sql: string, params: unknown[] = []) => {
     const stmt = db.prepare(sql);
     const returns = stmt.reader;
+    const runSync = () => {
+      if (returns) {
+        const rows = stmt.all(...params);
+        return { results: rows, meta: { changes: rows.length } };
+      }
+      const info = stmt.run(...params);
+      return { meta: { changes: info.changes } };
+    };
     return {
       bind: (...values: unknown[]) => statement(sql, values),
       all: async () => ({ results: returns ? stmt.all(...params) : [] }),
       first: async () => (returns ? stmt.get(...params) ?? null : null),
-      run: async () => {
-        if (returns) { const rows = stmt.all(...params); return { results: rows, meta: { changes: rows.length } }; }
-        const info = stmt.run(...params);
-        return { meta: { changes: info.changes } };
-      },
+      run: async () => runSync(),
+      __runSync: runSync,
     };
   };
+  let batchQueue: Promise<unknown> = Promise.resolve();
   return {
     prepare: (sql: string) => statement(sql),
-    batch: async (statements: Array<{ run(): Promise<unknown> }>) => {
-      db.exec("BEGIN");
-      try {
-        const results = [];
-        for (const item of statements) results.push(await item.run());
-        db.exec("COMMIT");
-        return results;
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
+    batch: (statements: Array<{ run(): Promise<unknown>; __runSync?: () => unknown }>) => {
+      const execute = async () => {
+        db.exec("BEGIN");
+        try {
+          const results = [];
+          for (const item of statements) {
+            results.push(typeof item.__runSync === "function" ? item.__runSync() : await item.run());
+          }
+          db.exec("COMMIT");
+          return results;
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      };
+      const result = batchQueue.then(execute, execute);
+      batchQueue = result.then(() => undefined, () => undefined);
+      return result;
     },
   } as unknown as D1Database;
 }

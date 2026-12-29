@@ -516,9 +516,15 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       const survivorToken = survivorId === "admin-1" ? "tok-a" : "tok-b";
       const disabledToken = disabledId === "admin-1" ? "tok-a" : "tok-b";
 
-      // Survivor session must stay active; disabled admin session must be revoked
+      // Survivor session must stay active (revoked_at IS NULL); disabled admin session must have revoked_at persisted
       await expect(sessions.findActiveByTokenHash(survivorToken, NOW)).resolves.not.toBeNull();
       await expect(sessions.findActiveByTokenHash(disabledToken, NOW)).resolves.toBeNull();
+      expect(
+        sqlite.prepare("SELECT revoked_at FROM sessions WHERE user_id = ?").get(survivorId),
+      ).toEqual({ revoked_at: null });
+      expect(
+        sqlite.prepare("SELECT revoked_at FROM sessions WHERE user_id = ?").get(disabledId),
+      ).toEqual({ revoked_at: NOW_MS });
 
       // Only the actually disabled admin gets an account_disabled security event
       const disableEvents = sqlite.prepare(
@@ -526,13 +532,17 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       ).all() as Array<{ user_id: string; event_type: string }>;
       expect(disableEvents).toEqual([{ user_id: disabledId, event_type: "account_disabled" }]);
 
-      // Re-enable disabled admin and test concurrent mutual demotion to teacher
+      // Re-enable disabled admin: old revoked session must NOT resurrect
       await admin.updateAccount({
         actor: { id: survivorId, username: survivorId === "admin-1" ? "admin_a" : "admin_b" },
         targetUserId: disabledId,
         disabled: false,
         now: NOW,
       });
+      await expect(sessions.findActiveByTokenHash(disabledToken, NOW)).resolves.toBeNull();
+      expect(
+        sqlite.prepare("SELECT revoked_at FROM sessions WHERE user_id = ?").get(disabledId),
+      ).toEqual({ revoked_at: NOW_MS });
 
       const demoteResults = await Promise.allSettled([
         admin.updateAccount({
@@ -567,6 +577,198 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
     }
   });
 
+  it("commits user update, audit event(s), and session revocation in a single atomic batch and rolls back completely on mid-batch failure", async () => {
+    const sqlite = migratedDatabase();
+    try {
+      sqlite.prepare("DELETE FROM users").run();
+      const baseDb = d1Shim(sqlite);
+      let batchCalls = 0;
+      const spyingDb: D1Database = {
+        prepare: baseDb.prepare.bind(baseDb),
+        batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+          batchCalls += 1;
+          return baseDb.batch<T>(statements);
+        },
+      } as D1Database;
+      const admin = new D1AdminAccounts(spyingDb);
+      const sessions = new D1SessionRepository(baseDb);
+
+      const insertUser = sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES (?, ?, '!proof-only', ?, 0, NULL, ?, ?)
+      `);
+      insertUser.run("admin-1", "admin_root", "admin", NOW_MS, NOW_MS);
+      insertUser.run("admin-2", "admin_target", "admin", NOW_MS, NOW_MS);
+      insertUser.run("teacher-1", "teacher_target", "teacher", NOW_MS, NOW_MS);
+
+      await sessions.create({
+        id: "sess-a2-1",
+        userId: "admin-2",
+        tokenHash: "tok-a2-1",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+      await sessions.create({
+        id: "sess-a2-2",
+        userId: "admin-2",
+        tokenHash: "tok-a2-2",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+      sqlite.prepare(`
+        INSERT INTO sessions (id, user_id, token_hash, last_seen_at, expires_at, created_at, revoked_at)
+        VALUES ('sess-a2-old', 'admin-2', 'tok-a2-old', ?, ?, ?, ?)
+      `).run(NOW_MS - 5_000, NOW_MS + 3_600_000, NOW_MS - 10_000, NOW_MS - 2_000);
+
+      // 1) Fault injection on session revocation step inside the single batch:
+      //    entire transaction must roll back (users.disabled_at/role untouched, sessions.revoked_at NULL, zero audit rows)
+      sqlite.exec(`
+        CREATE TRIGGER fail_session_revoke_once
+        BEFORE UPDATE OF revoked_at ON sessions
+        WHEN NEW.user_id = 'admin-2'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated_session_revoke_failure');
+        END;
+      `);
+
+      batchCalls = 0;
+      await expect(admin.updateAccount({
+        actor: { id: "admin-1", username: "admin_root" },
+        targetUserId: "admin-2",
+        disabled: true,
+        role: "teacher",
+        now: NOW,
+      })).rejects.toThrow("simulated_session_revoke_failure");
+      expect(batchCalls).toBe(1);
+
+      expect(sqlite.prepare("SELECT role, disabled_at FROM users WHERE id = 'admin-2'").get()).toEqual({
+        role: "admin",
+        disabled_at: null,
+      });
+      expect(
+        sqlite.prepare("SELECT id, revoked_at FROM sessions WHERE user_id = 'admin-2' ORDER BY id ASC").all(),
+      ).toEqual([
+        { id: "sess-a2-1", revoked_at: null },
+        { id: "sess-a2-2", revoked_at: null },
+        { id: "sess-a2-old", revoked_at: NOW_MS - 2_000 },
+      ]);
+      expect(
+        sqlite.prepare("SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-2'").get(),
+      ).toEqual({ count: 0 });
+      await expect(sessions.findActiveByTokenHash("tok-a2-1", NOW)).resolves.not.toBeNull();
+      sqlite.exec("DROP TRIGGER fail_session_revoke_once;");
+
+      // 2) Fault injection on security_events insert during demotion:
+      //    users.role must roll back atomically to 'admin'
+      sqlite.exec(`
+        CREATE TRIGGER fail_audit_insert_once
+        BEFORE INSERT ON security_events
+        WHEN NEW.user_id = 'admin-2'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated_audit_insert_failure');
+        END;
+      `);
+
+      batchCalls = 0;
+      await expect(admin.updateAccount({
+        actor: { id: "admin-1", username: "admin_root" },
+        targetUserId: "admin-2",
+        role: "teacher",
+        now: NOW,
+      })).rejects.toThrow("simulated_audit_insert_failure");
+      expect(batchCalls).toBe(1);
+
+      expect(sqlite.prepare("SELECT role, disabled_at FROM users WHERE id = 'admin-2'").get()).toEqual({
+        role: "admin",
+        disabled_at: null,
+      });
+      expect(
+        sqlite.prepare("SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-2'").get(),
+      ).toEqual({ count: 0 });
+      sqlite.exec("DROP TRIGGER fail_audit_insert_once;");
+
+      // 3) Normal single-batch disable + demote succeeds atomically, persists revoked_at on all active sessions,
+      //    preserves prior revoked_at on old sessions, writes both audit events, and re-enable never resurrects old sessions
+      batchCalls = 0;
+      await admin.updateAccount({
+        actor: { id: "admin-1", username: "admin_root" },
+        targetUserId: "admin-2",
+        disabled: true,
+        role: "teacher",
+        now: NOW,
+      });
+      expect(batchCalls).toBe(1);
+
+      expect(sqlite.prepare("SELECT role, disabled_at FROM users WHERE id = 'admin-2'").get()).toEqual({
+        role: "teacher",
+        disabled_at: NOW_MS,
+      });
+      expect(
+        sqlite.prepare("SELECT id, revoked_at FROM sessions WHERE user_id = 'admin-2' ORDER BY id ASC").all(),
+      ).toEqual([
+        { id: "sess-a2-1", revoked_at: NOW_MS },
+        { id: "sess-a2-2", revoked_at: NOW_MS },
+        { id: "sess-a2-old", revoked_at: NOW_MS - 2_000 },
+      ]);
+      expect(
+        sqlite.prepare("SELECT event_type FROM security_events WHERE user_id = 'admin-2' ORDER BY id ASC").all(),
+      ).toEqual([
+        { event_type: "account_disabled" },
+        { event_type: "role_updated" },
+      ]);
+
+      // Re-enable admin-2: old sessions remain revoked in DB and cannot be resurrected
+      const later = new Date(NOW_MS + 60_000);
+      await admin.updateAccount({
+        actor: { id: "admin-1", username: "admin_root" },
+        targetUserId: "admin-2",
+        disabled: false,
+        now: later,
+      });
+      expect(sqlite.prepare("SELECT disabled_at FROM users WHERE id = 'admin-2'").get()).toEqual({
+        disabled_at: null,
+      });
+      expect(
+        sqlite.prepare("SELECT id, revoked_at FROM sessions WHERE user_id = 'admin-2' ORDER BY id ASC").all(),
+      ).toEqual([
+        { id: "sess-a2-1", revoked_at: NOW_MS },
+        { id: "sess-a2-2", revoked_at: NOW_MS },
+        { id: "sess-a2-old", revoked_at: NOW_MS - 2_000 },
+      ]);
+      await expect(sessions.findActiveByTokenHash("tok-a2-1", later)).resolves.toBeNull();
+      await expect(sessions.findActiveByTokenHash("tok-a2-2", later)).resolves.toBeNull();
+
+      // 4) Disabling a teacher with active session also persists revoked_at in one batch
+      await sessions.create({
+        id: "sess-t1",
+        userId: "teacher-1",
+        tokenHash: "tok-t1",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+      batchCalls = 0;
+      await admin.updateAccount({
+        actor: { id: "admin-1", username: "admin_root" },
+        targetUserId: "teacher-1",
+        disabled: true,
+        now: NOW,
+      });
+      expect(batchCalls).toBe(1);
+      expect(
+        sqlite.prepare("SELECT revoked_at FROM sessions WHERE id = 'sess-t1'").get(),
+      ).toEqual({ revoked_at: NOW_MS });
+      await admin.updateAccount({
+        actor: { id: "admin-1", username: "admin_root" },
+        targetUserId: "teacher-1",
+        disabled: false,
+        now: later,
+      });
+      await expect(sessions.findActiveByTokenHash("tok-t1", later)).resolves.toBeNull();
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("blocks disabling/demoting when actor was concurrently disabled, rejects stopping the last admin with 409, and allows normal multi-admin disable", async () => {
     const sqlite = migratedDatabase();
     try {
@@ -582,6 +784,13 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       insertUser.run("admin-2", "admin_2", NOW_MS, NOW_MS);
       insertUser.run("admin-3", "admin_3", NOW_MS, NOW_MS);
 
+      await sessions.create({
+        id: "sess-1",
+        userId: "admin-1",
+        tokenHash: "tok-1",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
       await sessions.create({
         id: "sess-2",
         userId: "admin-2",
@@ -609,6 +818,7 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       });
       expect(okRes?.status).toBe(200);
       await expect(sessions.findActiveByTokenHash("tok-3", NOW)).resolves.toBeNull();
+      expect((sqlite.prepare("SELECT revoked_at FROM sessions WHERE id = 'sess-3'").get() as { revoked_at: number | null }).revoked_at).not.toBeNull();
       expect(sqlite.prepare(
         "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-3' AND event_type = 'account_disabled'",
       ).get()).toEqual({ count: 1 });
@@ -628,8 +838,9 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
         ok: false,
         error: { code: "ACCOUNT_CONFLICT" },
       });
-      // admin-2 must stay enabled, session intact, no audit event written
+      // admin-2 must stay enabled, session intact (revoked_at IS NULL), no audit event written
       await expect(sessions.findActiveByTokenHash("tok-2", NOW)).resolves.not.toBeNull();
+      expect(sqlite.prepare("SELECT revoked_at FROM sessions WHERE id = 'sess-2'").get()).toEqual({ revoked_at: null });
       expect(sqlite.prepare(
         "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-2' AND event_type = 'account_disabled'",
       ).get()).toEqual({ count: 0 });
@@ -646,6 +857,7 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       });
       expect(secondOk?.status).toBe(200);
       await expect(sessions.findActiveByTokenHash("tok-2", NOW)).resolves.toBeNull();
+      expect((sqlite.prepare("SELECT revoked_at FROM sessions WHERE id = 'sess-2'").get() as { revoked_at: number | null }).revoked_at).not.toBeNull();
 
       // Stopping the sole remaining enabled admin (admin-1) is rejected with 409 LAST_ADMIN_REQUIRED
       const lastAdminRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-1", {
@@ -663,6 +875,7 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
         error: { code: "LAST_ADMIN_REQUIRED" },
       });
       expect(sqlite.prepare("SELECT disabled_at FROM users WHERE id = 'admin-1'").get()).toEqual({ disabled_at: null });
+      expect(sqlite.prepare("SELECT revoked_at FROM sessions WHERE id = 'sess-1'").get()).toEqual({ revoked_at: null });
       expect(sqlite.prepare(
         "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-1' AND event_type = 'account_disabled'",
       ).get()).toEqual({ count: 0 });

@@ -605,35 +605,123 @@ export class D1AdminAccounts {
 
     const nowMs = (input.now ?? new Date()).getTime();
     const nextDisabledAt = nextDisabled ? (target.disabled_at ?? nowMs) : null;
-    const updateResult = await this.database.prepare(`
-      UPDATE users
-      SET role = ?, disabled_at = ?, updated_at = ?
-      WHERE id = ?
-        AND role = ?
-        AND ((? IS NULL AND disabled_at IS NULL) OR disabled_at = ?)
-        AND EXISTS (
-          SELECT 1 FROM users AS actor
-          WHERE actor.id = ? AND actor.role = 'admin' AND actor.disabled_at IS NULL
-        )
-        ${requiresOtherEnabledAdmin ? `AND (
-          NOT (role = 'admin' AND disabled_at IS NULL)
-          OR EXISTS (
-            SELECT 1 FROM users AS other
-            WHERE other.id <> users.id AND other.role = 'admin' AND other.disabled_at IS NULL
-          )
-        )` : ""}
-    `).bind(
-      nextRole,
-      nextDisabledAt,
-      nowMs,
-      target.id,
-      target.role,
-      target.disabled_at,
-      target.disabled_at,
-      input.actor.id,
-    ).run();
+    const shouldRevokeSessions = nextDisabled && target.disabled_at === null;
+    const auditEvents: Array<{ eventType: string; metadata: Record<string, unknown> }> = [];
+    if (shouldRevokeSessions) {
+      auditEvents.push({
+        eventType: "account_disabled",
+        metadata: { by: input.actor.username },
+      });
+    } else if (!nextDisabled && target.disabled_at !== null) {
+      auditEvents.push({
+        eventType: "account_enabled",
+        metadata: { by: input.actor.username },
+      });
+    }
+    if (nextRole !== target.role) {
+      auditEvents.push({
+        eventType: "role_updated",
+        metadata: { by: input.actor.username, from: target.role, to: nextRole },
+      });
+    }
 
-    if (Number(updateResult.meta?.changes ?? 0) === 0) {
+    const statements: D1PreparedStatement[] = [
+      this.database.prepare(`
+        UPDATE users
+        SET role = ?, disabled_at = ?, updated_at = ?
+        WHERE id = ?
+          AND role = ?
+          AND ((? IS NULL AND disabled_at IS NULL) OR disabled_at = ?)
+          AND EXISTS (
+            SELECT 1 FROM users AS actor
+            WHERE actor.id = ? AND actor.role = 'admin' AND actor.disabled_at IS NULL
+          )
+          ${requiresOtherEnabledAdmin ? `AND (
+            NOT (role = 'admin' AND disabled_at IS NULL)
+            OR EXISTS (
+              SELECT 1 FROM users AS other
+              WHERE other.id <> users.id AND other.role = 'admin' AND other.disabled_at IS NULL
+            )
+          )` : ""}
+      `).bind(
+        nextRole,
+        nextDisabledAt,
+        nowMs,
+        target.id,
+        target.role,
+        target.disabled_at,
+        target.disabled_at,
+        input.actor.id,
+      ),
+    ];
+
+    if (auditEvents.length > 0) {
+      const auditOperationId = crypto.randomUUID();
+      const [anchorEvent, ...extraEvents] = auditEvents;
+      statements.push(
+        this.database.prepare(`
+          INSERT INTO security_events (user_id, event_type, metadata, created_at)
+          SELECT ?, ?, ?, ?
+          WHERE changes() > 0
+        `).bind(
+          target.id,
+          anchorEvent.eventType,
+          JSON.stringify({ ...anchorEvent.metadata, opId: auditOperationId }),
+          nowMs,
+        ),
+      );
+      for (const extraEvent of extraEvents) {
+        statements.push(
+          this.database.prepare(`
+            INSERT INTO security_events (user_id, event_type, metadata, created_at)
+            SELECT ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM security_events
+              WHERE user_id = ?
+                AND event_type = ?
+                AND created_at = ?
+                AND json_extract(metadata, '$.opId') = ?
+            )
+          `).bind(
+            target.id,
+            extraEvent.eventType,
+            JSON.stringify(extraEvent.metadata),
+            nowMs,
+            target.id,
+            anchorEvent.eventType,
+            nowMs,
+            auditOperationId,
+          ),
+        );
+      }
+      if (shouldRevokeSessions) {
+        statements.push(
+          this.database.prepare(`
+            UPDATE sessions
+            SET revoked_at = ?
+            WHERE user_id = ?
+              AND revoked_at IS NULL
+              AND EXISTS (
+                SELECT 1 FROM security_events
+                WHERE user_id = ?
+                  AND event_type = ?
+                  AND created_at = ?
+                  AND json_extract(metadata, '$.opId') = ?
+              )
+          `).bind(
+            nowMs,
+            target.id,
+            target.id,
+            anchorEvent.eventType,
+            nowMs,
+            auditOperationId,
+          ),
+        );
+      }
+    }
+
+    const outcomes = await this.database.batch(statements);
+    if (Number(outcomes[0]?.meta?.changes ?? 0) === 0) {
       const stillExists = await this.database.prepare(
         "SELECT id FROM users WHERE id = ?",
       ).bind(target.id).first<{ id: string }>();
@@ -644,39 +732,6 @@ export class D1AdminAccounts {
         throw new AdminAccountError("LAST_ADMIN_REQUIRED", "系统至少需要保留一个启用中的管理员账号", 409);
       }
       throw new AdminAccountError("ACCOUNT_CONFLICT", "账号或管理员状态已变更，请刷新后重试", 409);
-    }
-
-    const followUps: D1PreparedStatement[] = [];
-    if (nextDisabled && target.disabled_at === null) {
-      followUps.push(
-        this.database.prepare(`
-          UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL
-        `).bind(nowMs, target.id),
-        this.database.prepare(`
-          INSERT INTO security_events (user_id, event_type, metadata, created_at)
-          VALUES (?, 'account_disabled', ?, ?)
-        `).bind(target.id, JSON.stringify({ by: input.actor.username }), nowMs),
-      );
-    } else if (!nextDisabled && target.disabled_at !== null) {
-      followUps.push(
-        this.database.prepare(`
-          INSERT INTO security_events (user_id, event_type, metadata, created_at)
-          VALUES (?, 'account_enabled', ?, ?)
-        `).bind(target.id, JSON.stringify({ by: input.actor.username }), nowMs),
-      );
-    }
-
-    if (nextRole !== target.role) {
-      followUps.push(
-        this.database.prepare(`
-          INSERT INTO security_events (user_id, event_type, metadata, created_at)
-          VALUES (?, 'role_updated', ?, ?)
-        `).bind(target.id, JSON.stringify({ by: input.actor.username, from: target.role, to: nextRole }), nowMs),
-      );
-    }
-
-    if (followUps.length > 0) {
-      await this.database.batch(followUps);
     }
   }
 
