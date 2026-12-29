@@ -15,6 +15,20 @@ export const EXPECTED_SUMMARY_KEY_SQL = `(
   status || ':' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)
 )`;
 
+// SQLite 的 SET 表达式都读取更新前的行。退回的报告仅供查看，直到新报告成功写回才重新绑定 OCR。
+export function enqueueReportStateSql(entry: "single" | "batch" | "revisionRequest"): string {
+  const reportRevision = entry === "revisionRequest"
+    ? "NULL"
+    : "CASE WHEN status = 'rejected' THEN NULL ELSE report_ocr_revision END";
+  const revision = entry === "batch" ? "revision + 1" : "revision";
+  const key = `CAST(${revision} AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' ||
+    CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' ||
+    CAST(COALESCE(${reportRevision}, -1) AS TEXT) || ':analyzing:-1'`;
+  // 只有批量入队会同时填充 summary_title，其他入口保留尚未回填的空摘要。
+  return `report_ocr_revision = ${reportRevision},
+    summary_state_key = ${entry === "batch" ? key : `CASE WHEN summary_state_key IS NULL THEN NULL ELSE ${key} END`}`;
+}
+
 export interface SummaryStateInputs {
   revision: number;
   imageRevision: number;

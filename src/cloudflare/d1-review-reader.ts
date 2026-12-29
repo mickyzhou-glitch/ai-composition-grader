@@ -617,7 +617,8 @@ export class D1ReviewReader {
 
   async queue(ownerId: string): Promise<unknown[]> {
     const { results = [] } = await this.database.prepare(`
-      SELECT id, student_name, class_name, config, status, revision, created_at
+      SELECT id, student_name, class_name, config, status, revision, created_at,
+        CASE WHEN status = 'failed' THEN report END AS failed_report
       FROM reviews
       WHERE owner_id = ?
         AND deleting_at IS NULL
@@ -626,17 +627,24 @@ export class D1ReviewReader {
         AND analysis_run_id IS NULL
         AND (
           status IN ('ready_for_review', 'exported')
-          OR (status = 'failed' AND json_valid(ocr_checkpoint)
+          OR (status = 'failed' AND CASE WHEN json_valid(report) AND json_valid(ocr_checkpoint) THEN
+              json_extract(report, '$.version') = 2
+              AND json_array_length(report, '$.paragraphReviews') > 0
               AND json_extract(ocr_checkpoint, '$.version') = 2
-              AND json_extract(ocr_checkpoint, '$.sourceRevision') = image_revision)
+              AND json_extract(ocr_checkpoint, '$.sourceRevision') = image_revision
+            ELSE 0 END)
         )
-        AND (
-          ocr_checkpoint IS NULL
-          OR report_ocr_revision = json_extract(ocr_checkpoint, '$.ocrRevision')
-        )
+        AND CASE WHEN ocr_checkpoint IS NULL THEN 1
+          WHEN json_valid(ocr_checkpoint) THEN report_ocr_revision = json_extract(ocr_checkpoint, '$.ocrRevision')
+          ELSE 0 END
       ORDER BY created_at ASC, id ASC
-    `).bind(ownerId).all<Pick<ReviewRow, "id" | "student_name" | "class_name" | "config" | "status" | "revision" | "created_at">>();
-    return results.map((review) => ({
+    `).bind(ownerId).all<Pick<ReviewRow, "id" | "student_name" | "class_name" | "config" | "status" | "revision" | "created_at"> & {
+      failed_report: string | null;
+    }>();
+    // 只取通过 SQL 初筛的失败报告做完整校验，正常队列不加载报告正文。
+    const eligible = results.filter(({ status, failed_report }) => status !== "failed"
+      || (failed_report !== null && isParagraphEvaluationReport(JSON.parse(failed_report))));
+    return eligible.map((review) => ({
       id: review.id,
       studentName: review.student_name, className: review.class_name ?? "",
       title: assignmentConfigSchema.parse(JSON.parse(review.config)).title,

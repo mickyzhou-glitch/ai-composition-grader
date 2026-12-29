@@ -490,7 +490,8 @@ describe("复核页", () => {
       .mockImplementationOnce(() => json({ job: null }))
       .mockImplementationOnce(() => json({ id: "job-2", status: "queued", progressStage: "queued" }))
       .mockImplementationOnce(() => json({ job: { id: "job-2", status: "succeeded", progressStage: "saving_result" } }))
-      .mockImplementationOnce(() => json(latest));
+      .mockImplementationOnce(() => json(latest))
+      .mockImplementationOnce(() => json({ ...latest, reportStale: true }));
     const user = userEvent.setup();
     render(<ReviewPage />);
     await user.click(await screen.findByRole("tab", { name: "识别原文" }));
@@ -498,8 +499,18 @@ describe("复核页", () => {
     await user.click(screen.getByRole("button", { name: "重新分析" }));
     expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({ mode: "full" });
     fireEvent(document, new Event("visibilitychange"));
-    expect(await screen.findByDisplayValue("重新识别的原文。")).toBeVisible();
-    expect(screen.getByRole("button", { name: "保存识别原文" })).toBeDisabled();
+    const editor = await screen.findByDisplayValue("重新识别的原文。");
+    expect(editor).toBeVisible();
+    const save = screen.getByRole("button", { name: "保存识别原文" });
+    expect(save).toBeDisabled();
+    fireEvent.change(editor, { target: { value: "重新识别的原文，已校正。" } });
+    await user.click(save);
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH");
+    expect(patch?.[0]).toBe("/api/reviews/review-1/ocr");
+    expect(JSON.parse(String(patch?.[1]?.body))).toMatchObject({
+      expectedImageRevision: 3, expectedOcrRevision: 1,
+      paragraphs: [{ paragraphId: "paragraph-1", text: "重新识别的原文，已校正。" }],
+    });
   });
 
   it("识别原文保存后保留旧报告并提示重新生成", async () => {
@@ -531,6 +542,15 @@ describe("复核页", () => {
     });
     await user.click(screen.getByRole("tab", { name: "批改报告" }));
     expect(screen.getByLabelText("优点一")).toHaveValue("真诚");
+  });
+
+  it("退回后重分析失败时说明旧报告仅供查看，不误称原文已更新", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => json({ ...paragraphReview, status: "failed", reportStale: true }))
+      .mockImplementationOnce(() => json({ job: null }));
+    render(<ReviewPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("旧报告仅供查看，请重新生成批改后再审核。");
+    expect(screen.getByRole("button", { name: "重新生成批改" })).toBeEnabled();
   });
 
   it("从过期提示重新生成时只提交 content_only，失败仍保留旧报告", async () => {

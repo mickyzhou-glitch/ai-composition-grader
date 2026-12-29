@@ -23,7 +23,7 @@ import { ExportMenu } from "../../../components/ExportMenu";
 import { usePendingRules } from "../../../components/PendingRulesContext";
 import { RevisionRequestDialog } from "../../../components/RevisionRequestDialog";
 import { ReviewExportList } from "../../../components/ReviewExportList";
-import { apiFetch, errorMessage } from "../../../lib/api";
+import { ApiError, apiFetch, errorMessage } from "../../../lib/api";
 import { downloadReviewArchive, type ExportFormat } from "../../../lib/review-export";
 import { exportEligibility, filterReviewsByStudentName, isReviewedPendingExport, reviewPrefetchWindow, toReviewSummary } from "../../../lib/review-queue";
 import type { PublicAnalysisJobView, ReviewSummaryView, RevisionRequestResult, ReviewView } from "../../../lib/types";
@@ -349,7 +349,8 @@ export function BatchReviewPage() {
       // 若另一标签页已更新该篇版本或审核状态，立即并发重取最新审核队列与待导出清单，并在「当前筛选可见队列」内对齐或切下一篇
       const reviewable = !loaded.teacherReviewedAt && (
         loaded.status === "ready_for_review" || loaded.status === "exported"
-        || (loaded.status === "failed" && loaded.report && !loaded.reportStale && loaded.ocr?.version === 2)
+        || (loaded.status === "failed" && loaded.report && isParagraphReportDraft(loaded.report)
+          && !loaded.reportStale && loaded.ocr?.version === 2)
       );
       if (loaded.revision !== current.revision || !reviewable) {
         try {
@@ -677,6 +678,18 @@ export function BatchReviewPage() {
     setRevisionDialogOpen(true);
   }
 
+  function removeReturnedReview(reviewId: string) {
+    for (const key of cacheRef.current.keys()) {
+      if (key.startsWith(`${reviewId}:`)) cacheRef.current.delete(key);
+    }
+    pendingExportSeqRef.current += 1;
+    setExportListLoading(false);
+    setReviewed((current) => current.filter(({ id }) => id !== reviewId));
+    setRevisionDialogOpen(false);
+    pendingRules?.refresh();
+    advanceAfterQueueRemoval(reviewId);
+  }
+
   async function rejectReview(input: { commonIssue: string; contentSuggestion: string; commonIssueScope?: "essay" | "standing" }) {
     if (!currentReview || !activeId || !activeItem || currentReview.id !== activeId || currentReview.id !== activeItem.id || currentReview.revision !== activeItem.revision || revisionSubmitting) return;
     const targetReview = currentReview;
@@ -693,15 +706,7 @@ export function BatchReviewPage() {
           changeRequest: input.contentSuggestion,
         }),
       });
-      for (const key of cacheRef.current.keys()) {
-        if (key.startsWith(`${targetReview.id}:`)) cacheRef.current.delete(key);
-      }
-      pendingExportSeqRef.current += 1;
-      setExportListLoading(false);
-      setReviewed((current) => current.filter(({ id }) => id !== targetReview.id));
-      setRevisionDialogOpen(false);
-      pendingRules?.refresh();
-      advanceAfterQueueRemoval(targetReview.id);
+      removeReturnedReview(targetReview.id);
     } catch (caught) {
       setRevisionError(errorMessage(caught));
     } finally {
@@ -726,20 +731,18 @@ export function BatchReviewPage() {
           contentSuggestion: input.contentSuggestion,
         }),
       });
-      for (const key of cacheRef.current.keys()) {
-        if (key.startsWith(`${targetReview.id}:`)) cacheRef.current.delete(key);
-      }
-      pendingExportSeqRef.current += 1;
-      setExportListLoading(false);
-      setReviewed((current) => current.filter(({ id }) => id !== targetReview.id));
       if (result.job.status === "queued" || result.job.status === "running") {
         setRevisionJobs((current) => [...current.filter(({ reviewId }) => reviewId !== result.job.reviewId), { reviewId: result.job.reviewId, jobId: result.job.id }]);
       }
-      setRevisionDialogOpen(false);
-      pendingRules?.refresh();
-      advanceAfterQueueRemoval(targetReview.id);
+      removeReturnedReview(targetReview.id);
     } catch (caught) {
-      setRevisionError(errorMessage(caught));
+      // 此错误只在服务端已保存退回意见并把派发失败写回数据库后返回。
+      if (caught instanceof ApiError && caught.code === "QUEUE_DISPATCH_FAILED") {
+        removeReturnedReview(targetReview.id);
+        setRevisionNotice("退回意见已保存，后台任务提交失败。作文未加入待审核队列，请在首页重新分析。");
+      } else {
+        setRevisionError(errorMessage(caught));
+      }
     } finally {
       setRevisionSubmitting(false);
     }

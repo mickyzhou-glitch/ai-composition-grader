@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { d1Shim, migratedDatabase } from "../../test/d1-sqlite-shim";
 import worker, { savePipelineResult } from "../../worker/index";
+import { CompositionReviewAdapter } from "../ai/composition-review-adapter";
 import { VisionOcrAdapter } from "../ai/vision-ocr-adapter";
 import { D1AnalysisJobs } from "./d1-analysis-jobs";
 import { sessionTokenHashFromRequest } from "./worker-auth-routes";
@@ -1156,13 +1157,18 @@ describe("重新分析与旧报告保护", () => {
     return { writer, reader, images, ocr, jobs, db, id, revision, enqueue, consume };
   }
 
-  it("全量识别原子递增并同步摘要，PATCH 拒绝过期、分析中和换图后的请求，兼容旧页面", async () => {
-    const { db, id, revision, ocr, images, enqueue } = await setup();
+  async function sessionHeaders() {
     const headers = { cookie: "__Host-zuowen_session=ocr-test", "content-type": "application/json" };
-    const url = `https://grader.workers.dev/api/reviews/${id}/ocr`;
-    const hash = await sessionTokenHashFromRequest(new Request(url, { headers }));
+    const hash = await sessionTokenHashFromRequest(new Request("https://grader.workers.dev/", { headers }));
     sqlite.prepare("INSERT INTO sessions (id, user_id, token_hash, last_seen_at, expires_at, created_at) VALUES ('s', 'u1', ?, ?, ?, ?)")
       .run(hash, Date.now(), Date.now() + 60_000, Date.now());
+    return headers;
+  }
+
+  it("全量识别原子递增并同步摘要，PATCH 拒绝过期、分析中和换图后的请求，兼容旧页面", async () => {
+    const { db, id, revision, ocr, images, enqueue } = await setup();
+    const headers = await sessionHeaders();
+    const url = `https://grader.workers.dev/api/reviews/${id}/ocr`;
     const patch = (expectedOcrRevision: number, expectedImageRevision?: number) =>
       worker.fetch(new Request(url, { method: "PATCH", headers, body: JSON.stringify({
         expectedOcrRevision, expectedImageRevision, paragraphs: [{ paragraphId: "paragraph-1", text: "教师修订。" }],
@@ -1188,8 +1194,9 @@ describe("重新分析与旧报告保护", () => {
     expect((await patch(0, 2)).status).toBe(200);
   });
 
-  it.each(["识别失败", "图片不可读", "原文已变"])("%s 后仅原文匹配的旧报告可以再次审核并导出", async (scenario) => {
-    const { db, id, revision, writer, reader, ocr, jobs, enqueue, consume } = await setup();
+  async function setupReport() {
+    const context = await setup();
+    const { db, id, ocr, enqueue } = context;
     const initial = await enqueue();
     sqlite.prepare("UPDATE analysis_jobs SET status = 'running', created_at = 1 WHERE id = ?").run(initial);
     await ocr.saveRecognized("u1", id, 1, recognized, initial);
@@ -1197,6 +1204,115 @@ describe("重新分析与旧报告保护", () => {
     await savePipelineResult(db, {
       id: initial, reviewId: id, ownerId: "u1", mode: "full", imageRevision: 1, config: JSON.parse(config),
     }, { report, annotations: [], ocrRevision: 0 });
+    const headers = await sessionHeaders();
+    const approveViaApi = (expectedRevision: number, submittedReport = report) =>
+      worker.fetch(new Request(`https://grader.workers.dev/api/reviews/${id}/teacher-review`, {
+        method: "POST", headers,
+        body: JSON.stringify({ expectedRevision, studentName: "测试", report: submittedReport, annotations: [] }),
+      }), { DB: db } as never);
+    return { ...context, report, approveViaApi, reanalysis: new D1Reanalysis(db) };
+  }
+
+  it.each(["单篇退回", "批量退回", "提交后台修改"])("%s 后任务失败，旧报告不能回队、审核或导出", async (entry) => {
+    const { id, revision, reanalysis, enqueue, consume, reader, writer, approveViaApi } = await setupReport();
+    let expectedRevision = revision + 1;
+    let jobId: string;
+    if (entry === "提交后台修改") {
+      const { job } = await reanalysis.requestRevision("u1", id, {
+        expectedRevision, commonIssue: "", contentSuggestion: "修改开头",
+      });
+      jobId = job.id;
+    } else {
+      const rejected = await reanalysis.rejectReview("u1", id, { expectedRevision, reason: "", changeRequest: "" });
+      expectedRevision = rejected.revision;
+      if (entry === "批量退回") {
+        const { submitted } = await reanalysis.commitBatch("u1", [{ reviewId: id, expectedRevision }]);
+        jobId = submitted[0].jobId;
+        expectedRevision = submitted[0].revision;
+      } else {
+        jobId = await enqueue();
+      }
+    }
+    const state = () => sqlite.prepare("SELECT report_ocr_revision, summary_state_key FROM reviews WHERE id = ?").get(id);
+    expect(state()).toEqual({ report_ocr_revision: null, summary_state_key: `${expectedRevision}:1:0:-1:analyzing:-1` });
+    if (entry === "提交后台修改") {
+      vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockRejectedValue(new Error("AI_REQUEST_FAILED"));
+      await consume(jobId);
+    } else {
+      await reanalysis.markDispatchFailed("u1", [jobId]);
+    }
+    expect(state()).toEqual({ report_ocr_revision: null, summary_state_key: `${expectedRevision}:1:0:-1:failed:-1` });
+    expect(await reader.get("u1", id)).toMatchObject({
+      status: "failed", revision: expectedRevision, reportStale: true, report: { grade: "A" }, ocr: { ocrRevision: 0 },
+    });
+    expect(await reader.queue("u1")).toEqual([]);
+    expect((await approveViaApi(expectedRevision)).status).toBe(409);
+    expect(await reader.checkExportable("u1", [{ id, revision: expectedRevision }])).toBe(false);
+    expect(await writer.markExported("u1", id)).toBe(false);
+  });
+
+  it.each(["审核不通过", "提交后台修改"])("%s 后成功保存新报告，恢复审核和导出", async (entry) => {
+    const { id, revision, report, reanalysis, consume, reader, writer, approveViaApi } = await setupReport();
+    let jobId: string;
+    if (entry === "审核不通过") {
+      const rejected = await reanalysis.rejectReview("u1", id, {
+        expectedRevision: revision + 1, reason: "修改结尾", changeRequest: "",
+      });
+      const { submitted } = await reanalysis.commitBatch("u1", [{ reviewId: id, expectedRevision: rejected.revision }]);
+      jobId = submitted[0].jobId;
+    } else {
+      const { job } = await reanalysis.requestRevision("u1", id, {
+        expectedRevision: revision + 1, commonIssue: "", contentSuggestion: "修改结尾",
+      });
+      jobId = job.id;
+    }
+    const replacement = { ...report, grade: "B" };
+    vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockResolvedValue({ report: replacement, annotationAnchors: [] });
+    await consume(jobId);
+    const expectedRevision = revision + (entry === "审核不通过" ? 4 : 2);
+    expect(await reader.get("u1", id)).toMatchObject({ reportStale: false, report: { grade: "B" } });
+    expect(await reader.queue("u1")).toMatchObject([{ id, revision: expectedRevision, status: "ready_for_review" }]);
+    expect((await approveViaApi(expectedRevision, replacement)).status).toBe(200);
+    expect(await writer.markExported("u1", id)).toBe(true);
+  });
+
+  it("单篇入队未插入任务时恢复入队前的退回状态、报告关联和摘要", async () => {
+    const { id, revision, reanalysis, enqueue } = await setupReport();
+    await reanalysis.rejectReview("u1", id, { expectedRevision: revision + 1, reason: "", changeRequest: "" });
+    const snapshot = () => sqlite.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
+    const before = snapshot();
+    sqlite.exec("CREATE TRIGGER ignore_job BEFORE INSERT ON analysis_jobs BEGIN SELECT RAISE(IGNORE); END");
+    await expect(enqueue()).rejects.toMatchObject({ code: "ANALYSIS_CONFLICT" });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("全量 OCR 已递增但内容批改失败，旧报告不能回队或审核", async () => {
+    const { id, revision, enqueue, consume, reader, writer, approveViaApi } = await setupReport();
+    vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockResolvedValue(recognized);
+    const content = vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockRejectedValue(new Error("AI_REQUEST_FAILED"));
+    await consume(await enqueue());
+    expect(content).toHaveBeenCalledOnce();
+    expect(await reader.get("u1", id)).toMatchObject({ status: "failed", reportStale: true, ocr: { ocrRevision: 1 } });
+    expect(await reader.queue("u1")).toEqual([]);
+    expect((await approveViaApi(revision + 1)).status).toBe(409);
+    expect(await writer.markExported("u1", id)).toBe(false);
+  });
+
+  it("失败状态下只让有效逐段格式的报告进入队列", async () => {
+    const { id, reader, reanalysis, enqueue } = await setupReport();
+    await reanalysis.markDispatchFailed("u1", [await enqueue()]);
+    expect(await reader.queue("u1")).toMatchObject([{ id }]);
+    for (const invalid of [
+      "{", '{"sampleParagraphs":[]}', '{"version":2,"paragraphReviews":[]}',
+      JSON.stringify({ ...JSON.parse(paragraphReport), paragraphReviews: [{}] }),
+    ]) {
+      sqlite.prepare("UPDATE reviews SET report = ? WHERE id = ?").run(invalid, id);
+      expect(await reader.queue("u1")).toEqual([]);
+    }
+  });
+
+  it.each(["识别失败", "图片不可读", "原文已变"])("%s 后仅原文匹配的旧报告可以再次审核并导出", async (scenario) => {
+    const { id, revision, report, writer, reader, ocr, jobs, enqueue, consume } = await setupReport();
     const approve = (expectedRevision: number) => writer.completeTeacherReview("u1", id, {
       expectedRevision, studentName: "测试", report: { ...report, personalizedComment: "教师手工修改。" }, annotations: [],
     });

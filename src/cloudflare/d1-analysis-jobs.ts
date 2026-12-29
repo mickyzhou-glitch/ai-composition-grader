@@ -5,6 +5,7 @@ import { describePublicAnalysisFailure } from "../jobs/public-analysis-failure";
 import { MAX_ANALYSIS_TEACHER_GUIDANCE_CHARS } from "../reanalysis/contracts";
 import { analysisModeForCheckpoint } from "../ocr/analysis-mode";
 import { ocrCheckpointSchema, type OcrCheckpoint } from "../ocr/contracts";
+import { enqueueReportStateSql } from "./review-summary-state";
 import type { AnalysisJobMode } from "./cloud-analysis-pipeline";
 
 // Queue consumers stop at 15 minutes of wall time. xAI content calls may use
@@ -130,7 +131,7 @@ export class D1AnalysisJobs {
     const existing = await this.active(ownerId, reviewId);
     const review = await this.database.prepare(`
       SELECT reviews.id, reviews.revision, reviews.image_revision, reviews.ocr_checkpoint,
-        reviews.config, reviews.status, reviews.teacher_reviewed_at,
+        reviews.config, reviews.status, reviews.teacher_reviewed_at, reviews.report_ocr_revision, reviews.updated_at,
         reviews.export_ready_version, reviews.export_blocked_reason, reviews.summary_state_key,
         COUNT(review_images.id) AS image_count
       FROM reviews LEFT JOIN review_images ON review_images.review_id = reviews.id
@@ -143,6 +144,8 @@ export class D1AnalysisJobs {
       config?: string | null;
       status: string;
       teacher_reviewed_at: number | null;
+      report_ocr_revision: number | null;
+      updated_at: number;
       export_ready_version?: string | null;
       export_blocked_reason?: string | null;
       summary_state_key?: string | null;
@@ -175,15 +178,15 @@ export class D1AnalysisJobs {
           UPDATE reviews SET status = 'analyzing', analysis_run_id = ?,
             teacher_reviewed_at = NULL, export_ready_version = NULL,
             export_blocked_reason = CASE WHEN summary_state_key IS NULL THEN export_blocked_reason ELSE '尚未经过老师审核' END,
-            summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':analyzing:-1') END,
+            ${enqueueReportStateSql("single")},
             updated_at = ?
           WHERE id = ? AND owner_id = ? AND deleting_at IS NULL AND revision = ?
-            AND analysis_run_id IS NULL
+            AND analysis_run_id IS NULL AND status = ? AND report_ocr_revision IS ?
             AND NOT EXISTS (
               SELECT 1 FROM analysis_jobs
               WHERE review_id = ? AND status IN ('queued', 'running')
             )
-        `).bind(id, now, reviewId, ownerId, review.revision, reviewId),
+        `).bind(id, now, reviewId, ownerId, review.revision, review.status, review.report_ocr_revision, reviewId),
         this.database.prepare(`
           INSERT INTO analysis_jobs (
             id, review_id, owner_id, mode, status, attempt, available_at,
@@ -215,16 +218,17 @@ export class D1AnalysisJobs {
         && (outcomes[1]?.meta.changes ?? 0) !== 1
       ) {
         await this.database.prepare(`
-          UPDATE reviews SET status = ?, analysis_run_id = NULL,
+          UPDATE reviews SET status = ?, analysis_run_id = NULL, report_ocr_revision = ?,
             teacher_reviewed_at = ?, export_ready_version = ?, export_blocked_reason = ?, summary_state_key = ?, updated_at = ?
           WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND revision = ?
         `).bind(
           review.status,
+          review.report_ocr_revision,
           review.teacher_reviewed_at,
           review.export_ready_version ?? null,
           review.export_blocked_reason ?? null,
           review.summary_state_key ?? null,
-          Date.now(),
+          review.updated_at,
           reviewId,
           ownerId,
           id,

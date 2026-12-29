@@ -13,6 +13,7 @@ import {
 import { analysisModeForCheckpoint, type AnalysisMode } from "../ocr/analysis-mode";
 import { readStoredOcrCheckpoint } from "../ocr/contracts";
 import {
+  enqueueReportStateSql,
   SUMMARY_TITLE_MAX_CHARS,
   truncateSummaryField,
 } from "./review-summary-state";
@@ -587,7 +588,7 @@ export class D1Reanalysis {
       this.database.prepare(`
         UPDATE reviews SET status = 'analyzing', analysis_run_id = ?, teacher_reviewed_at = NULL,
           export_ready_version = NULL, export_blocked_reason = '尚未经过老师审核',
-          summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':analyzing:-1') END,
+          ${enqueueReportStateSql("revisionRequest")},
           pdf_filename = NULL, pdf_path = NULL, pdf_revision = NULL, exported_at = NULL, updated_at = ?
         WHERE id = ? AND owner_id = ? AND revision = ? AND deleting_at IS NULL
           AND status IN ('draft', 'ready_for_review', 'exported', 'failed', 'rejected')
@@ -648,7 +649,7 @@ export class D1Reanalysis {
           revision = revision + 1, status = 'analyzing', analysis_run_id = ?,
           teacher_reviewed_at = NULL, export_ready_version = NULL,
           export_blocked_reason = '尚未经过老师审核',
-          summary_state_key = CAST(revision + 1 AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':analyzing:-1',
+          ${enqueueReportStateSql("batch")},
           pdf_filename = NULL, pdf_path = NULL,
           pdf_revision = NULL, exported_at = NULL, updated_at = ?
         WHERE id = ? AND owner_id = ? AND revision = ? AND deleting_at IS NULL
