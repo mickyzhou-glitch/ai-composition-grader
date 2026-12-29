@@ -507,10 +507,13 @@ describe("复核页", () => {
     await user.click(save);
     const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH");
     expect(patch?.[0]).toBe("/api/reviews/review-1/ocr");
-    expect(JSON.parse(String(patch?.[1]?.body))).toMatchObject({
-      expectedImageRevision: 3, expectedOcrRevision: 1,
+    const patchBody = JSON.parse(String(patch?.[1]?.body)) as Record<string, unknown>;
+    expect(patchBody).toEqual({
+      expectedOcrRevision: 1,
       paragraphs: [{ paragraphId: "paragraph-1", text: "重新识别的原文，已校正。" }],
     });
+    expect(patchBody).not.toHaveProperty("expectedImageRevision");
+    expect(new Headers(patch?.[1]?.headers).get("x-expected-image-revision")).toBe("3");
   });
 
   it("识别原文保存后保留旧报告并提示重新生成", async () => {
@@ -537,9 +540,14 @@ describe("复核页", () => {
     await user.click(screen.getByRole("button", { name: "保存识别原文" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("批改报告基于旧版识别原文");
-    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toMatchObject({
-      expectedOcrRevision: 1, expectedImageRevision: 3,
+    const savedInit = fetchMock.mock.calls[2][1];
+    const savedBody = JSON.parse(String(savedInit?.body)) as Record<string, unknown>;
+    expect(savedBody).toEqual({
+      expectedOcrRevision: 1,
+      paragraphs: [{ paragraphId: "paragraph-1", text: "老师修正后的作文。" }],
     });
+    expect(savedBody).not.toHaveProperty("expectedImageRevision");
+    expect(new Headers(savedInit?.headers).get("x-expected-image-revision")).toBe("3");
     await user.click(screen.getByRole("tab", { name: "批改报告" }));
     expect(screen.getByLabelText("优点一")).toHaveValue("真诚");
   });

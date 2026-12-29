@@ -99,6 +99,76 @@ describe("createWorkerOpenAIClient", () => {
     }
   });
 
+  it("无 HTTP 状态的网络错或 SSE 断流在退避越界截止时稳定抛出 TimeoutError，不误保留无状态错误", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn<typeof fetch>()
+      // ① 剩余 501ms 时遇到 TypeError，进入 500ms 退避，唤醒时越过截止时间 -> 命中退避后截止退出点，必须抛 TimeoutError
+      .mockImplementationOnce(async () => {
+        vi.setSystemTime(180_499);
+        setTimeout(() => vi.setSystemTime(181_001), 499);
+        throw new TypeError("network reset");
+      })
+      // ② 剩余 400ms 不足 500ms 退避时遇到 TypeError -> 命中退避前截止退出点，直接抛 TimeoutError
+      .mockImplementationOnce(async () => {
+        vi.setSystemTime(180_600);
+        throw new TypeError("socket hang up");
+      })
+      // ③ SSE 读取阶段遇到无 HTTP 状态网络断流，退避前越界截止 -> 必须抛 TimeoutError
+      .mockImplementationOnce(async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          vi.setSystemTime(180_700);
+          controller.error(new TypeError("stream connection reset"));
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }))
+      // ④ SSE 读取阶段遇到半截断流（TransientStreamError，无 HTTP 状态），剩余 501ms 退避唤醒后越界 -> 必须抛 TimeoutError
+      .mockImplementationOnce(async () => {
+        const encoder = new TextEncoder();
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            vi.setSystemTime(180_499);
+            setTimeout(() => vi.setSystemTime(181_001), 499);
+            controller.enqueue(encoder.encode("data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"));
+            controller.close();
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = createWorkerOpenAIClient({
+        apiKey: "test",
+        baseURL: "https://gateway.test/v1",
+        timeout: 180_000,
+        deadlineMs: 181_000,
+        maxRetries: 1,
+      });
+
+      vi.setSystemTime(1_000);
+      const pendingNetwork = client.chat.completions.create({}).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(pendingNetwork).resolves.toMatchObject({ name: "TimeoutError" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(1_000);
+      await expect(client.chat.completions.create({})).rejects.toMatchObject({ name: "TimeoutError" });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      vi.setSystemTime(1_000);
+      await expect(client.chat.completions.create({ model: "m", messages: [] })).rejects.toMatchObject({
+        name: "TimeoutError",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      vi.setSystemTime(1_000);
+      const pendingStream = client.chat.completions.create({ model: "m", messages: [] }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(pendingStream).resolves.toMatchObject({ name: "TimeoutError" });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("只发送 OpenAI 兼容网关所需的认证与 JSON 请求头", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
       choices: [{ message: { content: "{}" } }],

@@ -32,11 +32,14 @@ export function OcrTextEditor({
     setSaving(true);
     setError("");
     try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (imageRevision !== undefined) {
+        headers["X-Expected-Image-Revision"] = String(imageRevision);
+      }
       const review = await apiFetch<ReviewView>(`/api/reviews/${encodeURIComponent(reviewId)}/ocr`, {
         method: "PATCH",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({
-          expectedImageRevision: imageRevision,
           expectedOcrRevision: ocr.ocrRevision,
           paragraphs: texts.map((text, index) => ({
             paragraphId: paragraphs[index].id,

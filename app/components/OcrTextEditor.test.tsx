@@ -1,8 +1,17 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 import { OcrTextEditor } from "./OcrTextEditor";
+
+const baselineStrictOcrBodySchema = z.object({
+  expectedOcrRevision: z.number().int().nonnegative(),
+  paragraphs: z.array(z.object({
+    paragraphId: z.string().regex(/^paragraph-[1-9]\d*$/u),
+    text: z.string().trim().min(1),
+  }).strict()).min(1),
+}).strict();
 
 function json(data: unknown) {
   return Promise.resolve(new Response(JSON.stringify({ ok: true, data }), {
@@ -20,6 +29,7 @@ describe("OcrTextEditor", () => {
     const user = userEvent.setup();
     render(<OcrTextEditor
       reviewId="review-1"
+      imageRevision={4}
       ocr={{
         version: 2,
         ocrRevision: 2,
@@ -54,13 +64,18 @@ describe("OcrTextEditor", () => {
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
     expect(fetchMock.mock.calls[0][0]).toBe("/api/reviews/review-1/ocr");
-    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)).toEqual({
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as Record<string, unknown>;
+    expect(body).toEqual({
       expectedOcrRevision: 2,
       paragraphs: [
         { paragraphId: "paragraph-1", text: "老师修正后的第一段" },
         { paragraphId: "paragraph-2", text: "第二段原文" },
       ],
     });
+    expect(body).not.toHaveProperty("expectedImageRevision");
+    expect(() => baselineStrictOcrBodySchema.parse(body)).not.toThrow();
+    expect(new Headers(init.headers).get("x-expected-image-revision")).toBe("4");
     expect(onSaved).toHaveBeenCalledWith(savedReview);
   });
 

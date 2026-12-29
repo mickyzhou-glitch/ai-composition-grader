@@ -1169,10 +1169,17 @@ describe("重新分析与旧报告保护", () => {
     const { db, id, revision, ocr, images, enqueue } = await setup();
     const headers = await sessionHeaders();
     const url = `https://grader.workers.dev/api/reviews/${id}/ocr`;
-    const patch = (expectedOcrRevision: number, expectedImageRevision?: number) =>
-      worker.fetch(new Request(url, { method: "PATCH", headers, body: JSON.stringify({
-        expectedOcrRevision, expectedImageRevision, paragraphs: [{ paragraphId: "paragraph-1", text: "教师修订。" }],
-      }) }), { DB: db } as never);
+    const patch = (expectedOcrRevision: number, expectedImageRevision?: number | string) =>
+      worker.fetch(new Request(url, {
+        method: "PATCH",
+        headers: expectedImageRevision === undefined
+          ? headers
+          : { ...headers, "X-Expected-Image-Revision": String(expectedImageRevision) },
+        body: JSON.stringify({
+          expectedOcrRevision,
+          paragraphs: [{ paragraphId: "paragraph-1", text: "教师修订。" }],
+        }),
+      }), { DB: db } as never);
 
     expect((await ocr.saveRecognized("u1", id, 1, recognized)).ocrRevision).toBe(0);
     expect((await ocr.saveRecognized("u1", id, 1, recognized)).ocrRevision).toBe(1);
@@ -1181,6 +1188,11 @@ describe("重新分析与旧报告保护", () => {
     expect(sqlite.prepare("SELECT ocr_revision_cached, summary_state_key FROM reviews WHERE id = ?").get(id))
       .toEqual({ ocr_revision_cached: 2, summary_state_key: `${revision}:1:2:-1:draft:-1` });
     expect((await patch(0, 1)).status).toBe(409);
+    for (const invalidHeader of ["", "-1", "1.5", "01", "abc", "9007199254740992"]) {
+      const invalidRes = await patch(2, invalidHeader);
+      expect(invalidRes.status).toBe(400);
+      await expect(invalidRes.json()).resolves.toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+    }
     const legacy = await patch(2);
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toMatchObject({ data: { imageRevision: 1, ocr: { ocrRevision: 3 } } });

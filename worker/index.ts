@@ -71,13 +71,26 @@ import {
 import { z, ZodError } from "zod";
 
 const editOcrParagraphsSchema = z.object({
-  expectedImageRevision: z.number().int().nonnegative().optional(),
   expectedOcrRevision: z.number().int().nonnegative(),
   paragraphs: z.array(z.object({
     paragraphId: z.string().regex(/^paragraph-[1-9]\d*$/u),
     text: z.string().trim().min(1),
   }).strict()).min(1),
 }).strict();
+
+function parseExpectedImageRevisionHeader(request: Request): number | undefined {
+  const raw = request.headers.get("x-expected-image-revision");
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!/^(?:0|[1-9]\d*)$/u.test(trimmed)) {
+    throw new Error("INVALID_EXPECTED_IMAGE_REVISION");
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error("INVALID_EXPECTED_IMAGE_REVISION");
+  }
+  return value;
+}
 
 const gradingOpinionUpdateSchema = z.object({
   text: z.string().trim().min(1).max(MAX_REVISION_FIELD_CHARS),
@@ -1283,13 +1296,14 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
       const reviewId = decodeURIComponent(ocrMatch[1]);
       try {
+        const expectedImageRevision = parseExpectedImageRevisionHeader(request);
         const body = editOcrParagraphsSchema.parse(await request.json());
         await new D1OcrCheckpointRepository(env.DB).editParagraphTexts(
           user.id,
           reviewId,
           body.expectedOcrRevision,
           body.paragraphs,
-          body.expectedImageRevision,
+          expectedImageRevision,
         );
         const review = await new D1ReviewReader(env.DB).get(user.id, reviewId);
         if (!review) return apiError("REVIEW_NOT_FOUND", "批改记录不存在", 404);

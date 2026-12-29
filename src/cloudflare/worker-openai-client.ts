@@ -540,6 +540,11 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
           const name = "name" in error ? String(error.name) : "";
           return name === "TimeoutError" || name === "AbortError";
         };
+        const isRetryableUpstreamStatusError = (error: unknown): boolean => {
+          if (!error || typeof error !== "object") return false;
+          const status = "status" in error ? (error as { status?: unknown }).status : undefined;
+          return typeof status === "number" && RETRYABLE_UPSTREAM_STATUSES.has(status);
+        };
         const buildUpstreamError = async (response: Response) => {
           const payload = await responsePayload(response);
           const detail = upstreamErrorDetail(payload, UPSTREAM_DETAIL_LIMIT, options.apiKey);
@@ -549,17 +554,14 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
             ...(detail ? { error: { message: detail } } : {}),
           });
         };
-        const waitForRetry = async (
-          response: Response | null,
-          attempt: number,
-          retryError: unknown,
-          preserveOnTimeout: boolean,
-        ) => {
+        const waitForRetry = async (response: Response | null, attempt: number, retryError: unknown) => {
+          if (isRetryableUpstreamStatusError(retryError)) {
+            lastRetryableUpstreamError = retryError;
+          }
           const delay = retryDelayMs(response, attempt, options.timeout);
-          if (signal.aborted || Date.now() + delay >= end) throw retryError;
-          if (preserveOnTimeout) lastRetryableUpstreamError = retryError;
+          if (signal.aborted || Date.now() + delay >= end) throw lastRetryableUpstreamError ?? expired();
           if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-          if (signal.aborted || Date.now() >= end) throw retryError;
+          if (signal.aborted || Date.now() >= end) throw lastRetryableUpstreamError ?? expired();
         };
         for (let attempt = 0; ; attempt += 1) {
           if (signal.aborted || (attempt > 0 && Date.now() >= end)) {
@@ -582,11 +584,11 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
               signal,
             });
           } catch (error) {
-            if (isAbortOrTimeoutError(error) && lastRetryableUpstreamError !== undefined) {
-              throw lastRetryableUpstreamError;
+            if (isAbortOrTimeoutError(error) || signal.aborted) {
+              throw lastRetryableUpstreamError ?? (isAbortOrTimeoutError(error) ? error : expired());
             }
-            if (attempt < maxRetries && !signal.aborted && isTransientFetchFailure(error)) {
-              await waitForRetry(null, attempt, error, false);
+            if (attempt < maxRetries && isTransientFetchFailure(error)) {
+              await waitForRetry(null, attempt, error);
               continue;
             }
             throw error;
@@ -594,7 +596,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
 
           if (!response.ok && attempt < maxRetries && RETRYABLE_UPSTREAM_STATUSES.has(response.status)) {
             const upstreamError = await buildUpstreamError(response);
-            await waitForRetry(response, attempt, upstreamError, true);
+            await waitForRetry(response, attempt, upstreamError);
             continue;
           }
 
@@ -626,19 +628,12 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
             try {
               return await readSseChatCompletion(response, options.apiKey);
             } catch (error) {
-              if (isAbortOrTimeoutError(error) && lastRetryableUpstreamError !== undefined) {
-                throw lastRetryableUpstreamError;
+              if (isAbortOrTimeoutError(error) || signal.aborted) {
+                throw lastRetryableUpstreamError ?? (isAbortOrTimeoutError(error) ? error : expired());
               }
-              const errStatus = typeof (error as { status?: unknown })?.status === "number"
-                ? (error as { status: number }).status
-                : undefined;
-              const isRetryableStatus = errStatus !== undefined && RETRYABLE_UPSTREAM_STATUSES.has(errStatus);
-              if (
-                attempt < maxRetries
-                && !signal.aborted
-                && (isTransientFetchFailure(error) || isRetryableStatus)
-              ) {
-                await waitForRetry(null, attempt, error, isRetryableStatus);
+              const isRetryableStatus = isRetryableUpstreamStatusError(error);
+              if (attempt < maxRetries && (isTransientFetchFailure(error) || isRetryableStatus)) {
+                await waitForRetry(null, attempt, error);
                 continue;
               }
               throw error;

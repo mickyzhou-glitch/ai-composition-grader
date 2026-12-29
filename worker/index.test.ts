@@ -816,6 +816,113 @@ describe("Cloudflare Worker", () => {
     });
   });
 
+  it("OCR PATCH 跨版本兼容：X-Expected-Image-Revision 头精确校验，正文保持 4598ae1 strict schema 兼容，未带头向后兼容", async () => {
+    const { z } = await import("zod");
+    const { d1Shim, migratedDatabase } = await import("../test/d1-sqlite-shim");
+    const { hashSessionToken } = await import("../src/auth/password");
+    const { D1OcrCheckpointRepository } = await import("../src/cloudflare/d1-ocr-checkpoint");
+
+    // 模拟回滚至 4598ae1 时的原 strict schema（仅允许 expectedOcrRevision + paragraphs）
+    const baseline4598ae1OcrSchema = z.object({
+      expectedOcrRevision: z.number().int().nonnegative(),
+      paragraphs: z.array(z.object({
+        paragraphId: z.string().regex(/^paragraph-[1-9]\d*$/u),
+        text: z.string().trim().min(1),
+      }).strict()).min(1),
+    }).strict();
+
+    const sqlite = migratedDatabase();
+    try {
+      const db = d1Shim(sqlite);
+      const now = Date.now();
+      sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES ('teacher-ocr', 'teacher-ocr', 'hash', 'teacher', 0, NULL, ?, ?)
+      `).run(now, now);
+      sqlite.prepare(`
+        INSERT INTO sessions (id, user_id, token_hash, last_seen_at, expires_at, created_at, revoked_at)
+        VALUES ('sess-ocr', 'teacher-ocr', ?, ?, ?, ?, NULL)
+      `).run(hashSessionToken("session-token"), now, now + 3_600_000, now);
+      sqlite.prepare(`
+        INSERT INTO reviews (id, owner_id, status, student_name, class_name, config, revision, image_revision, created_at, updated_at)
+        VALUES ('review-1', 'teacher-ocr', 'ready_for_review', '小明', '', ?, 2, 3, ?, ?)
+      `).run(JSON.stringify(reviewConfig), now, now);
+      await new D1OcrCheckpointRepository(db).saveRecognized("teacher-ocr", "review-1", 3, {
+        pages: [{ pageIndex: 0, text: "原文第一段。", readable: true, warnings: [], blocks: [{ text: "原文第一段。", x: 0.1, y: 0.2, width: 0.5, height: 0.08 }] }],
+        paragraphs: [{
+          paragraphIndex: 0,
+          text: "原文第一段。",
+          segments: [{ pageIndex: 0, text: "原文第一段。", x: 0.1, y: 0.2, width: 0.5, height: 0.08 }],
+        }],
+      });
+
+      const env = workerEnv(() => new Response("asset"), db);
+      const newFrontendPayload = {
+        expectedOcrRevision: 0,
+        paragraphs: [{ paragraphId: "paragraph-1", text: "新前端修正后的第一段。" }],
+      };
+      // ② 模拟回滚至 4598ae1：原 strict schema 必须无条件通过新前端发出的 JSON body
+      expect(() => baseline4598ae1OcrSchema.parse(newFrontendPayload)).not.toThrow();
+
+      const baseHeaders = {
+        cookie: "__Host-zuowen_session=session-token",
+        "content-type": "application/json",
+      };
+
+      // ① 非法 X-Expected-Image-Revision 头返回 400
+      for (const badHeader of ["", "  ", "-1", "3.5", "03", "abc", "1, 2"]) {
+        const bad = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/ocr", {
+          method: "PATCH",
+          headers: { ...baseHeaders, "X-Expected-Image-Revision": badHeader },
+          body: JSON.stringify(newFrontendPayload),
+        }), env);
+        expect(bad.status).toBe(400);
+        await expect(bad.json()).resolves.toMatchObject({ ok: false, error: { code: "VALIDATION_ERROR" } });
+      }
+
+      // ① 不匹配的 X-Expected-Image-Revision 头返回 409 IMAGE_REVISION_CONFLICT
+      const mismatch = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/ocr", {
+        method: "PATCH",
+        headers: { ...baseHeaders, "X-Expected-Image-Revision": "2" },
+        body: JSON.stringify(newFrontendPayload),
+      }), env);
+      expect(mismatch.status).toBe(409);
+      await expect(mismatch.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "IMAGE_REVISION_CONFLICT" },
+      });
+
+      // ① 匹配的 X-Expected-Image-Revision 头成功保存（ocrRevision 0 -> 1）
+      const matched = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/ocr", {
+        method: "PATCH",
+        headers: { ...baseHeaders, "X-Expected-Image-Revision": "3" },
+        body: JSON.stringify(newFrontendPayload),
+      }), env);
+      expect(matched.status).toBe(200);
+      await expect(matched.json()).resolves.toMatchObject({
+        ok: true,
+        data: { imageRevision: 3, ocr: { ocrRevision: 1 } },
+      });
+
+      // ③ 旧前端（无 body 扩展字段且无 X-Expected-Image-Revision 头）继续向后兼容保存（ocrRevision 1 -> 2）
+      const legacyClient = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/ocr", {
+        method: "PATCH",
+        headers: baseHeaders,
+        body: JSON.stringify({
+          expectedOcrRevision: 1,
+          paragraphs: [{ paragraphId: "paragraph-1", text: "旧前端保存的修订。" }],
+        }),
+      }), env);
+      expect(legacyClient.status).toBe(200);
+      await expect(legacyClient.json()).resolves.toMatchObject({
+        ok: true,
+        data: { imageRevision: 3, ocr: { ocrRevision: 2 } },
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("报告保存先校验版本，最后才把任务标记成功", async () => {
     const prepared: Array<{ sql: string; bindings: unknown[] }> = [];
     const database = {
