@@ -444,32 +444,6 @@ export class D1Reanalysis {
     return { submitted, skipped: skippedItems };
   }
 
-  async markDispatchFailed(ownerId: string, jobIds: string[]): Promise<void> {
-    if (jobIds.length === 0) return;
-    const now = Date.now();
-    const statements: D1ReanalysisStatement[] = [];
-    for (const jobId of jobIds) {
-      statements.push(this.database.prepare(`
-        UPDATE analysis_jobs
-        SET status = 'failed', error_code = 'QUEUE_DISPATCH_FAILED', finished_at = ?
-        WHERE id = ? AND owner_id = ? AND status = 'queued'
-      `).bind(now, jobId, ownerId));
-      statements.push(this.database.prepare(`
-        UPDATE reviews
-        SET status = 'failed', analysis_run_id = NULL, updated_at = ?,
-          summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':failed:' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)) END
-        WHERE owner_id = ? AND analysis_run_id = ? AND status = 'analyzing'
-          AND EXISTS (
-            SELECT 1 FROM analysis_jobs
-            WHERE id = ? AND owner_id = ? AND review_id = reviews.id
-              AND status = 'failed' AND error_code = 'QUEUE_DISPATCH_FAILED'
-              AND finished_at = ?
-          )
-      `).bind(now, ownerId, jobId, jobId, ownerId, now));
-    }
-    await this.database.batch(statements);
-  }
-
   private async commitOne(
     ownerId: string,
     item: BatchReanalysisCommitItem,

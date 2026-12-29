@@ -1443,12 +1443,9 @@ describe("重新分析与旧报告保护", () => {
     }
     const state = () => sqlite.prepare("SELECT report_ocr_revision, summary_state_key FROM reviews WHERE id = ?").get(id);
     expect(state()).toEqual({ report_ocr_revision: null, summary_state_key: `${expectedRevision}:1:0:-1:analyzing:-1` });
-    if (entry === "提交后台修改") {
-      vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockRejectedValue(new Error("AI_REQUEST_FAILED"));
-      await consume(jobId);
-    } else {
-      await reanalysis.markDispatchFailed("u1", [jobId]);
-    }
+    vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockRejectedValue(new Error("AI_REQUEST_FAILED"));
+    vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockRejectedValue(new Error("AI_REQUEST_FAILED"));
+    await consume(jobId);
     expect(state()).toEqual({ report_ocr_revision: null, summary_state_key: `${expectedRevision}:1:0:-1:failed:-1` });
     expect(await reader.get("u1", id)).toMatchObject({
       status: "failed", revision: expectedRevision, reportStale: true, report: { grade: "A" }, ocr: { ocrRevision: 0 },
@@ -1510,8 +1507,9 @@ describe("重新分析与旧报告保护", () => {
   });
 
   it("失败状态下只让有效逐段格式的报告进入队列", async () => {
-    const { id, reader, reanalysis, enqueue } = await setupReport();
-    await reanalysis.markDispatchFailed("u1", [await enqueue()]);
+    const { id, reader, consume, enqueue } = await setupReport();
+    vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockRejectedValue(new Error("AI_REQUEST_FAILED"));
+    await consume(await enqueue());
     expect(await reader.queue("u1")).toMatchObject([{ id }]);
     for (const invalid of [
       "{", '{"sampleParagraphs":[]}', '{"version":2,"paragraphReviews":[]}',
@@ -1575,5 +1573,177 @@ describe("重新分析与旧报告保护", () => {
     expect(await reader.get("u1", id)).toMatchObject({
       status: "needs_better_images", report: null, ocr: { pages: [{ readable: false }] },
     });
+  });
+
+  it("班级 + 非空题目组合筛选命中 0016 三列复合索引，且空/非空班级 × NULL/空串/非空题目列表与计数完全准确", async () => {
+    const localSqlite = migratedDatabase();
+    try {
+      const baseTime = 1_700_000_000_000;
+      const insertReview = localSqlite.prepare(`
+        INSERT INTO reviews (
+          id, owner_id, status, student_name, class_name, config, report,
+          revision, image_revision, has_report, summary_title, summary_grade,
+          summary_is_legacy, ocr_revision_cached, report_ocr_revision,
+          export_ready_version, summary_state_key, teacher_reviewed_at,
+          created_at, updated_at
+        ) VALUES (
+          ?, 'u1', 'ready_for_review', ?, ?, ?, ?,
+          1, 1, 1, ?, 'A',
+          0, 0, 0,
+          '1:1:0:0', ?, ?,
+          ?, ?
+        )
+      `);
+      const seed = (id: string, studentName: string, className: string, summaryTitle: string | null, offsetSec: number) => {
+        const reviewedAt = baseTime + offsetSec * 1000;
+        const rowConfig = JSON.stringify({
+          title: summaryTitle ?? "",
+          grade: "六年级",
+          writingRequirements: "叙事",
+          targetCharacters: 600,
+          structureRequirements: "完整",
+          scoringFocus: "细节",
+          templateType: "custom",
+        });
+        insertReview.run(
+          id,
+          studentName,
+          className,
+          rowConfig,
+          paragraphReport,
+          summaryTitle,
+          `1:1:0:0:ready_for_review:${reviewedAt}`,
+          reviewedAt,
+          baseTime + offsetSec * 1000,
+          baseTime + offsetSec * 1000,
+        );
+      };
+
+      // 6-cell matrix: className ∈ {"", "六（1）班"} × summary_title ∈ {NULL, "", "春天的风"}
+      seed("r-empty-null", "甲一", "", null, 1);
+      seed("r-empty-blank", "甲二", "", "", 2);
+      seed("r-empty-titled", "甲三", "", "春天的风", 3);
+      seed("r-c1-null", "乙一", "六（1）班", null, 4);
+      seed("r-c1-blank", "乙二", "六（1）班", "", 5);
+      seed("r-c1-titled", "乙三", "六（1）班", "春天的风", 6);
+      // Extra noise rows to ensure query planner prefers indexes
+      seed("r-c2-other", "丙一", "六（2）班", "秋天的雨", 7);
+
+      const db = d1Shim(localSqlite);
+      const capturedQueries: Array<{ sql: string; params: unknown[] }> = [];
+      const spyingDb: D1Database = {
+        prepare(sql: string) {
+          const prepared = db.prepare(sql);
+          return {
+            ...prepared,
+            bind(...params: unknown[]) {
+              capturedQueries.push({ sql, params });
+              return prepared.bind(...params);
+            },
+          } as D1PreparedStatement;
+        },
+        batch: db.batch.bind(db),
+      } as D1Database;
+      const reader = new D1ReviewReader(spyingDb);
+
+      // 1. 班级 + 非空题目：验证列表、计数、可导出与交齐比对 SQL 全部命中 0016 三列复合索引
+      const combo = await reader.summaryPage("u1", {
+        classFilter: "六（1）班",
+        titleFilter: "春天的风",
+        page: 1,
+        pageSize: 20,
+      });
+      expect(combo.totalFiltered).toBe(1);
+      expect(combo.items.map((item) => item.id)).toEqual(["r-c1-titled"]);
+      expect(combo.exportableReviewedIds).toEqual(["r-c1-titled"]);
+      expect(combo.titleSubmissions?.map((item) => item.id)).toEqual(["r-c1-titled"]);
+
+      const comboQueries = capturedQueries.filter(
+        ({ sql }) => sql.includes("class_name = ?") && sql.includes("summary_title = ?"),
+      );
+      // Count + exportable + titleSubmissions + page list = 4 queries (plus matchingFailed = 5 when statusFilter === "")
+      expect(comboQueries.length).toBeGreaterThanOrEqual(4);
+      for (const { sql, params } of comboQueries) {
+        const plan = localSqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+        const planText = plan.map((row) => row.detail).join(" | ");
+        expect(planText).toContain("reviews_owner_class_title_updated_idx");
+      }
+
+      // 2. 仅非空题目（不限班级）：验证命中 reviews_owner_title_updated_idx
+      capturedQueries.length = 0;
+      const titleOnly = await reader.summaryPage("u1", {
+        classFilter: null,
+        titleFilter: "春天的风",
+        page: 1,
+        pageSize: 20,
+      });
+      expect(titleOnly.totalFiltered).toBe(2);
+      expect(titleOnly.items.map((item) => item.id)).toEqual(["r-c1-titled", "r-empty-titled"]);
+      expect(titleOnly.exportableReviewedIds).toEqual(["r-c1-titled", "r-empty-titled"]);
+      const titleOnlyQueries = capturedQueries.filter(
+        ({ sql }) => !sql.includes("class_name = ?") && sql.includes("summary_title = ?"),
+      );
+      expect(titleOnlyQueries.length).toBeGreaterThanOrEqual(4);
+      for (const { sql, params } of titleOnlyQueries) {
+        const plan = localSqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+        expect(plan.map((row) => row.detail).join(" | ")).toContain("reviews_owner_title_updated_idx");
+      }
+
+      // 3. 空班级 × 非空题目
+      const emptyClassTitled = await reader.summaryPage("u1", {
+        classFilter: "",
+        titleFilter: "春天的风",
+        page: 1,
+        pageSize: 20,
+      });
+      expect(emptyClassTitled.totalFiltered).toBe(1);
+      expect(emptyClassTitled.items.map((item) => item.id)).toEqual(["r-empty-titled"]);
+      expect(emptyClassTitled.exportableReviewedIds).toEqual(["r-empty-titled"]);
+
+      // 4. 空班级 × 空题目（同时命中 NULL 与 ''）
+      const emptyClassUntitled = await reader.summaryPage("u1", {
+        classFilter: "",
+        titleFilter: "",
+        page: 1,
+        pageSize: 20,
+      });
+      expect(emptyClassUntitled.totalFiltered).toBe(2);
+      expect(emptyClassUntitled.items.map((item) => item.id)).toEqual(["r-empty-blank", "r-empty-null"]);
+      expect(emptyClassUntitled.exportableReviewedIds).toEqual(["r-empty-blank", "r-empty-null"]);
+
+      // 5. 非空班级 × 空题目（同时命中 NULL 与 ''）
+      const c1Untitled = await reader.summaryPage("u1", {
+        classFilter: "六（1）班",
+        titleFilter: "",
+        page: 1,
+        pageSize: 20,
+      });
+      expect(c1Untitled.totalFiltered).toBe(2);
+      expect(c1Untitled.items.map((item) => item.id)).toEqual(["r-c1-blank", "r-c1-null"]);
+      expect(c1Untitled.exportableReviewedIds).toEqual(["r-c1-blank", "r-c1-null"]);
+
+      // 6. 不限班级 × 空题目（跨班级命中全部 NULL 与 ''）
+      const allUntitled = await reader.summaryPage("u1", {
+        classFilter: null,
+        titleFilter: "",
+        page: 1,
+        pageSize: 20,
+      });
+      expect(allUntitled.totalFiltered).toBe(4);
+      expect(allUntitled.items.map((item) => item.id)).toEqual([
+        "r-c1-blank",
+        "r-c1-null",
+        "r-empty-blank",
+        "r-empty-null",
+      ]);
+      expect(allUntitled.exportableReviewedIds).toEqual([
+        "r-c1-blank",
+        "r-c1-null",
+        "r-empty-blank",
+        "r-empty-null",
+      ]);
+    } finally {
+      localSqlite.close();
+    }
   });
 });

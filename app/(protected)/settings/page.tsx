@@ -32,6 +32,7 @@ interface EditableContentProfile {
   keyConfigured: boolean;
   enabled: boolean;
   userIds: string[];
+  initialUserIds: string[];
 }
 
 const defaults: SettingsByRole = {
@@ -64,7 +65,14 @@ function toEditableProfile(profile: ContentModelProfileView): EditableContentPro
     keyConfigured: profile.keyConfigured,
     enabled: profile.enabled,
     userIds: [...profile.userIds],
+    initialUserIds: [...profile.userIds],
   };
+}
+
+function sameUserIdSet(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const rightSet = new Set(right);
+  return left.every((id) => rightSet.has(id));
 }
 
 let draftCounter = 0;
@@ -160,6 +168,7 @@ export default function SettingsPage() {
         keyConfigured: false,
         enabled: true,
         userIds: [],
+        initialUserIds: [],
       },
     ]);
   }
@@ -214,6 +223,7 @@ export default function SettingsPage() {
     setError("");
     setSuccess("");
     const trimmedKey = profile.apiKey.trim();
+    const userIdsChanged = profile.isNew || !sameUserIdSet(profile.userIds, profile.initialUserIds);
     try {
       const saved = await apiFetch<ContentModelProfileView>(
         profile.id
@@ -228,7 +238,8 @@ export default function SettingsPage() {
             model: profile.model,
             ...(trimmedKey ? { apiKey: trimmedKey } : {}),
             enabled: profile.enabled,
-            userIds: profile.userIds,
+            // 仅在新增规则或用户显式改动账号勾选时传数组；未改动账号时传 null，既让新版后端跳过归属表，也防止回滚到旧版后端时误将 undefined 当 [] 清空账号。
+            userIds: userIdsChanged ? profile.userIds : null,
           }),
         },
       );
@@ -240,6 +251,7 @@ export default function SettingsPage() {
         return {
           ...item,
           userIds: item.userIds.filter((userId) => !assignedSet.has(userId)),
+          initialUserIds: item.initialUserIds.filter((userId) => !assignedSet.has(userId)),
         };
       }));
       setSavedProfiles((current) => {

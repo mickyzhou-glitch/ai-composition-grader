@@ -454,4 +454,220 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       sqlite.close();
     }
   });
+
+  it("atomically prevents concurrent mutual admin disable/demote from leaving zero enabled admins and never revokes sessions or writes audit logs on conflict", async () => {
+    const sqlite = migratedDatabase();
+    try {
+      sqlite.prepare("DELETE FROM users").run();
+      const db = d1Shim(sqlite);
+      const admin = new D1AdminAccounts(db);
+      const sessions = new D1SessionRepository(db);
+
+      const insertUser = sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES (?, ?, '!proof-only', 'admin', 0, NULL, ?, ?)
+      `);
+      insertUser.run("admin-1", "admin_a", NOW_MS, NOW_MS);
+      insertUser.run("admin-2", "admin_b", NOW_MS, NOW_MS);
+
+      await sessions.create({
+        id: "sess-a",
+        userId: "admin-1",
+        tokenHash: "tok-a",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+      await sessions.create({
+        id: "sess-b",
+        userId: "admin-2",
+        tokenHash: "tok-b",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+
+      // Two admins concurrently attempt to disable each other
+      const [resA, resB] = await Promise.allSettled([
+        admin.updateAccount({
+          actor: { id: "admin-1", username: "admin_a" },
+          targetUserId: "admin-2",
+          disabled: true,
+          now: NOW,
+        }),
+        admin.updateAccount({
+          actor: { id: "admin-2", username: "admin_b" },
+          targetUserId: "admin-1",
+          disabled: true,
+          now: NOW,
+        }),
+      ]);
+
+      const fulfilled = [resA, resB].filter((item) => item.status === "fulfilled");
+      const rejected = [resA, resB].filter((item): item is PromiseRejectedResult => item.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]!.reason).toMatchObject({ code: "LAST_ADMIN_REQUIRED", status: 409 });
+
+      const enabledAdmins = sqlite.prepare(
+        "SELECT id FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+      ).all() as Array<{ id: string }>;
+      expect(enabledAdmins).toHaveLength(1);
+      const survivorId = enabledAdmins[0]!.id;
+      const disabledId = survivorId === "admin-1" ? "admin-2" : "admin-1";
+      const survivorToken = survivorId === "admin-1" ? "tok-a" : "tok-b";
+      const disabledToken = disabledId === "admin-1" ? "tok-a" : "tok-b";
+
+      // Survivor session must stay active; disabled admin session must be revoked
+      await expect(sessions.findActiveByTokenHash(survivorToken, NOW)).resolves.not.toBeNull();
+      await expect(sessions.findActiveByTokenHash(disabledToken, NOW)).resolves.toBeNull();
+
+      // Only the actually disabled admin gets an account_disabled security event
+      const disableEvents = sqlite.prepare(
+        "SELECT user_id, event_type FROM security_events WHERE event_type = 'account_disabled'",
+      ).all() as Array<{ user_id: string; event_type: string }>;
+      expect(disableEvents).toEqual([{ user_id: disabledId, event_type: "account_disabled" }]);
+
+      // Re-enable disabled admin and test concurrent mutual demotion to teacher
+      await admin.updateAccount({
+        actor: { id: survivorId, username: survivorId === "admin-1" ? "admin_a" : "admin_b" },
+        targetUserId: disabledId,
+        disabled: false,
+        now: NOW,
+      });
+
+      const demoteResults = await Promise.allSettled([
+        admin.updateAccount({
+          actor: { id: "admin-1", username: "admin_a" },
+          targetUserId: "admin-2",
+          role: "teacher",
+          now: NOW,
+        }),
+        admin.updateAccount({
+          actor: { id: "admin-2", username: "admin_b" },
+          targetUserId: "admin-1",
+          role: "teacher",
+          now: NOW,
+        }),
+      ]);
+      expect(demoteResults.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+      const demoteRejected = demoteResults.filter((item): item is PromiseRejectedResult => item.status === "rejected");
+      expect(demoteRejected).toHaveLength(1);
+      expect(demoteRejected[0]!.reason).toMatchObject({ code: "LAST_ADMIN_REQUIRED", status: 409 });
+
+      const remainingAdmins = sqlite.prepare(
+        "SELECT id FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+      ).all() as Array<{ id: string }>;
+      expect(remainingAdmins).toHaveLength(1);
+      const roleEvents = sqlite.prepare(
+        "SELECT user_id FROM security_events WHERE event_type = 'role_updated'",
+      ).all() as Array<{ user_id: string }>;
+      expect(roleEvents).toHaveLength(1);
+      expect(roleEvents[0]!.user_id).not.toBe(remainingAdmins[0]!.id);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("blocks disabling/demoting when actor was concurrently disabled, rejects stopping the last admin with 409, and allows normal multi-admin disable", async () => {
+    const sqlite = migratedDatabase();
+    try {
+      sqlite.prepare("DELETE FROM users").run();
+      const db = d1Shim(sqlite);
+      const sessions = new D1SessionRepository(db);
+
+      const insertUser = sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES (?, ?, '!proof-only', 'admin', 0, NULL, ?, ?)
+      `);
+      insertUser.run("admin-1", "admin_1", NOW_MS, NOW_MS);
+      insertUser.run("admin-2", "admin_2", NOW_MS, NOW_MS);
+      insertUser.run("admin-3", "admin_3", NOW_MS, NOW_MS);
+
+      await sessions.create({
+        id: "sess-2",
+        userId: "admin-2",
+        tokenHash: "tok-2",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+      await sessions.create({
+        id: "sess-3",
+        userId: "admin-3",
+        tokenHash: "tok-3",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+
+      // Normal multi-admin disable via HTTP route: admin-1 disables admin-3
+      const okRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-3", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ disabled: true }),
+      }), {
+        user: { id: "admin-1", username: "admin_1", role: "admin", mustChangePassword: false },
+        database: db,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(okRes?.status).toBe(200);
+      await expect(sessions.findActiveByTokenHash("tok-3", NOW)).resolves.toBeNull();
+      expect(sqlite.prepare(
+        "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-3' AND event_type = 'account_disabled'",
+      ).get()).toEqual({ count: 1 });
+
+      // Disabled actor (admin-3) attempts to disable admin-2 while admin-1 & admin-2 are still enabled -> 409 conflict
+      const staleActorRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-2", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ disabled: true }),
+      }), {
+        user: { id: "admin-3", username: "admin_3", role: "admin", mustChangePassword: false },
+        database: db,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(staleActorRes?.status).toBe(409);
+      await expect(staleActorRes!.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "ACCOUNT_CONFLICT" },
+      });
+      // admin-2 must stay enabled, session intact, no audit event written
+      await expect(sessions.findActiveByTokenHash("tok-2", NOW)).resolves.not.toBeNull();
+      expect(sqlite.prepare(
+        "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-2' AND event_type = 'account_disabled'",
+      ).get()).toEqual({ count: 0 });
+
+      // admin-1 disables admin-2 -> succeeds (leaving only admin-1 enabled)
+      const secondOk = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-2", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ disabled: true }),
+      }), {
+        user: { id: "admin-1", username: "admin_1", role: "admin", mustChangePassword: false },
+        database: db,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(secondOk?.status).toBe(200);
+      await expect(sessions.findActiveByTokenHash("tok-2", NOW)).resolves.toBeNull();
+
+      // Stopping the sole remaining enabled admin (admin-1) is rejected with 409 LAST_ADMIN_REQUIRED
+      const lastAdminRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-1", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ disabled: true }),
+      }), {
+        user: { id: "admin-2", username: "admin_2", role: "admin", mustChangePassword: false },
+        database: db,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(lastAdminRes?.status).toBe(409);
+      await expect(lastAdminRes!.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "LAST_ADMIN_REQUIRED" },
+      });
+      expect(sqlite.prepare("SELECT disabled_at FROM users WHERE id = 'admin-1'").get()).toEqual({ disabled_at: null });
+      expect(sqlite.prepare(
+        "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-1' AND event_type = 'account_disabled'",
+      ).get()).toEqual({ count: 0 });
+    } finally {
+      sqlite.close();
+    }
+  });
 });

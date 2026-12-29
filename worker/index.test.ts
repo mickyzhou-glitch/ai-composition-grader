@@ -1536,7 +1536,6 @@ describe("Cloudflare Worker", () => {
         progressStage: "queued", message: null, createdAt: new Date(1_700_000_000_000).toISOString(), finishedAt: null,
       },
     });
-    const markDispatchFailed = vi.spyOn(D1Reanalysis.prototype, "markDispatchFailed").mockResolvedValue();
     const response = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/revision-request", {
       method: "POST",
       headers: {
@@ -1550,9 +1549,7 @@ describe("Cloudflare Worker", () => {
     expect(response.status).toBe(202);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(body).not.toContain("queue internals");
-    expect(markDispatchFailed).not.toHaveBeenCalled();
     requestRevision.mockRestore();
-    markDispatchFailed.mockRestore();
   });
 
   it("Queue sendBatch 失败保留整批待派发任务", async () => {
@@ -1566,7 +1563,6 @@ describe("Cloudflare Worker", () => {
       ],
       skipped: [],
     });
-    const markDispatchFailed = vi.spyOn(D1Reanalysis.prototype, "markDispatchFailed").mockResolvedValue();
     const response = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/batch-reanalysis", {
       method: "POST",
       headers: {
@@ -1580,13 +1576,11 @@ describe("Cloudflare Worker", () => {
     }), Object.assign(workerEnv(() => new Response("asset"), database), { ANALYSIS_QUEUE: jobs }) as never);
 
     expect(response.status).toBe(200);
-    expect(markDispatchFailed).not.toHaveBeenCalled();
     expect(jobs.sendBatch).toHaveBeenCalledWith([
       { body: { jobId: "job-1" } },
       { body: { jobId: "job-3" } },
     ]);
     commitBatch.mockRestore();
-    markDispatchFailed.mockRestore();
   });
 
   it("批量未知错误保留此前已提交 job，返回 500 no-store 且不投递 Queue", async () => {
@@ -1595,7 +1589,6 @@ describe("Cloudflare Worker", () => {
     const commitBatch = vi.spyOn(D1Reanalysis.prototype, "commitBatch").mockRejectedValue(
       new D1ReanalysisBatchError([{ reviewId: "review-1", jobId: "job-1", revision: 4 }]),
     );
-    const markDispatchFailed = vi.spyOn(D1Reanalysis.prototype, "markDispatchFailed").mockResolvedValue();
     const response = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/batch-reanalysis", {
       method: "POST",
       headers: {
@@ -1613,10 +1606,8 @@ describe("Cloudflare Worker", () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(body).not.toContain("D1 raw internal details");
     expect(JSON.parse(body)).toMatchObject({ error: { details: { submittedIds: ["review-1"] } } });
-    expect(markDispatchFailed).not.toHaveBeenCalled();
     expect(jobs.sendBatch).not.toHaveBeenCalled();
     commitBatch.mockRestore();
-    markDispatchFailed.mockRestore();
   });
 
   it("单篇 analyze 投递 Queue 失败时保留任务并返回 202", async () => {
@@ -1626,7 +1617,6 @@ describe("Cloudflare Worker", () => {
       job: { id: "job-single-1", reviewId: "review-1", status: "queued" },
       newlyQueued: true,
     });
-    const markDispatchFailed = vi.spyOn(D1Reanalysis.prototype, "markDispatchFailed").mockResolvedValue();
     const response = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/analyze", {
       method: "POST",
       headers: {
@@ -1641,9 +1631,7 @@ describe("Cloudflare Worker", () => {
       ok: true,
       data: { id: "job-single-1", status: "queued" },
     });
-    expect(markDispatchFailed).not.toHaveBeenCalled();
     enqueue.mockRestore();
-    markDispatchFailed.mockRestore();
   });
 
   it("替换上传图片成功后清理 R2 中的旧图且不影响返回结构", async () => {
@@ -2492,6 +2480,95 @@ describe("Cloudflare Worker", () => {
         { user_id: "teacher01", profile_id: profileB.id },
         { user_id: "teacher02", profile_id: profileB.id },
       ]);
+
+      // 8.5 仅改配置 1 名称（不更新账号归属：userIds=null 或省略）绝不抢回已转入配置 2 的账号，且显式传 userIds=[] 可正常清空
+      const renameAWithNull = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileA.id}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 A 改名",
+          baseUrl: "https://a.example/v1",
+          model: "model-a",
+          enabled: true,
+          userIds: null,
+        }),
+      }), env);
+      expect(renameAWithNull.status).toBe(200);
+      await expect(renameAWithNull.json()).resolves.toMatchObject({
+        ok: true,
+        data: { id: profileA.id, name: "规则 A 改名", userIds: [] },
+      });
+      // teacher01 与 teacher02 仍留在规则 B
+      expect(sqlite.prepare("SELECT user_id, profile_id FROM content_model_profile_users ORDER BY user_id ASC").all()).toEqual([
+        { user_id: "teacher01", profile_id: profileB.id },
+        { user_id: "teacher02", profile_id: profileB.id },
+      ]);
+
+      // 省略 userIds（undefined）更新规则 B 名称也必须保留现有账号，不能误清空
+      const renameBOmitted = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileB.id}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 B 改名",
+          baseUrl: "https://b.example/v1",
+          model: "model-b",
+          enabled: true,
+        }),
+      }), env);
+      expect(renameBOmitted.status).toBe(200);
+      await expect(renameBOmitted.json()).resolves.toMatchObject({
+        ok: true,
+        data: { id: profileB.id, name: "规则 B 改名", userIds: ["teacher01", "teacher02"] },
+      });
+
+      // 非法类型 userIds 仍返回 400
+      const invalidUserIds = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileB.id}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 B 改名",
+          baseUrl: "https://b.example/v1",
+          model: "model-b",
+          enabled: true,
+          userIds: "teacher01",
+        }),
+      }), env);
+      expect(invalidUserIds.status).toBe(400);
+
+      // 显式传 userIds: ["teacher01"] 仅保留 teacher01，随后显式传 userIds: [] 清空全部归属
+      const trimB = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileB.id}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 B 改名",
+          baseUrl: "https://b.example/v1",
+          model: "model-b",
+          enabled: true,
+          userIds: ["teacher01"],
+        }),
+      }), env);
+      expect(trimB.status).toBe(200);
+      expect(sqlite.prepare("SELECT user_id, profile_id FROM content_model_profile_users ORDER BY user_id ASC").all()).toEqual([
+        { user_id: "teacher01", profile_id: profileB.id },
+      ]);
+
+      const clearB = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileB.id}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: "规则 B 改名",
+          baseUrl: "https://b.example/v1",
+          model: "model-b",
+          enabled: true,
+          userIds: [],
+        }),
+      }), env);
+      expect(clearB.status).toBe(200);
+      await expect(clearB.json()).resolves.toMatchObject({
+        ok: true,
+        data: { id: profileB.id, userIds: [] },
+      });
+      expect(sqlite.prepare("SELECT COUNT(*) AS count FROM content_model_profile_users").get()).toEqual({ count: 0 });
 
       // 9. DELETE 删除规则 B -> 级联解除所有关联账号绑定
       const delB = await worker.fetch(new Request(`https://grader.workers.dev/api/settings/content-profiles/${profileB.id}`, {

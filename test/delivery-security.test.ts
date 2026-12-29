@@ -422,7 +422,6 @@ describe("最终交付的本机安全默认值", () => {
         progressStage: "queued", message: null, createdAt: new Date().toISOString(), finishedAt: null,
       },
     });
-    vi.spyOn(D1Reanalysis.prototype, "markDispatchFailed").mockResolvedValue();
     const response = await worker.fetch(new Request(
       "https://grader.workers.dev/api/reviews/review-1/revision-request",
       {

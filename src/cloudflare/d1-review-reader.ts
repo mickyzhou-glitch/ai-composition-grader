@@ -120,6 +120,29 @@ const EXPECTED_EXPORT_READY_SQL = `(
   CAST(COALESCE(report_ocr_revision, -1) AS TEXT)
 )`;
 
+function buildClassTitlePredicates(
+  classFilter: string | null,
+  titleFilter: string | null,
+): { clauses: string[]; bindings: unknown[] } {
+  const clauses: string[] = [];
+  const bindings: unknown[] = [];
+
+  if (classFilter !== null) {
+    clauses.push("class_name = ?");
+    bindings.push(classFilter);
+  }
+  if (titleFilter !== null) {
+    if (titleFilter === "") {
+      clauses.push("COALESCE(summary_title, '') = ''");
+    } else {
+      clauses.push("summary_title = ?");
+      bindings.push(titleFilter);
+    }
+  }
+
+  return { clauses, bindings };
+}
+
 function buildSummaryFilterWhere(
   ownerId: string,
   classFilter: string | null,
@@ -127,17 +150,9 @@ function buildSummaryFilterWhere(
   statusFilter: HistoryStatusFilter,
   normalizedSearch: string,
 ): { whereSql: string; bindings: unknown[] } {
-  const clauses: string[] = ["owner_id = ?", "deleting_at IS NULL"];
-  const bindings: unknown[] = [ownerId];
-
-  if (classFilter !== null) {
-    clauses.push("COALESCE(class_name, '') = ?");
-    bindings.push(classFilter);
-  }
-  if (titleFilter !== null) {
-    clauses.push("COALESCE(summary_title, '') = ?");
-    bindings.push(titleFilter);
-  }
+  const classTitle = buildClassTitlePredicates(classFilter, titleFilter);
+  const clauses: string[] = ["owner_id = ?", "deleting_at IS NULL", ...classTitle.clauses];
+  const bindings: unknown[] = [ownerId, ...classTitle.bindings];
   if (normalizedSearch) {
     clauses.push("instr(LOWER(COALESCE(student_name, '')), ?) > 0");
     bindings.push(normalizedSearch);
@@ -387,14 +402,16 @@ export class D1ReviewReader {
 
     const { whereSql, bindings } = buildSummaryFilterWhere(ownerId, classFilter, titleFilter, statusFilter, normalizedSearch);
     const canMatchFailed = statusFilter === "" || statusFilter === "failed";
-    const exportableBindings: unknown[] = [
-      ownerId,
-      ...(classFilter !== null ? [classFilter] : []),
-      ...(titleFilter !== null ? [titleFilter] : []),
-    ];
+    const exportableClassTitle = buildClassTitlePredicates(classFilter, titleFilter);
+    const exportableFilterSql = exportableClassTitle.clauses.map((clause) => `AND ${clause}`).join("\n          ");
+    const exportableBindings: unknown[] = [ownerId, ...exportableClassTitle.bindings];
     const shouldLoadTitleSubmissions = titleFilter !== null && titleFilter !== "";
+    const titleSubmissionClassTitle = shouldLoadTitleSubmissions
+      ? buildClassTitlePredicates(classFilter, titleFilter)
+      : { clauses: [], bindings: [] };
+    const titleSubmissionFilterSql = titleSubmissionClassTitle.clauses.map((clause) => `AND ${clause}`).join("\n              ");
     const titleSubmissionBindings: unknown[] = shouldLoadTitleSubmissions
-      ? [ownerId, titleFilter, ...(classFilter !== null ? [classFilter] : [])]
+      ? [ownerId, ...titleSubmissionClassTitle.bindings]
       : [];
 
     // 第 2 步：并行查询班级列表、题目列表、班级花名册、当前筛选可导出 ID、当前筛选总数、失败记录与所选题目的交齐比对行
@@ -414,7 +431,7 @@ export class D1ReviewReader {
       this.database.prepare(`
         SELECT summary_title, MAX(updated_at) AS latest_at
         FROM reviews
-        WHERE owner_id = ? AND deleting_at IS NULL AND COALESCE(summary_title, '') <> ''
+        WHERE owner_id = ? AND deleting_at IS NULL AND summary_title IS NOT NULL AND summary_title <> ''
         GROUP BY summary_title
         ORDER BY latest_at DESC, summary_title ASC
       `).bind(ownerId).all<{ summary_title: string; latest_at: number }>(),
@@ -426,8 +443,7 @@ export class D1ReviewReader {
           AND deleting_at IS NULL
           AND teacher_reviewed_at IS NOT NULL
           AND status NOT IN ('exported', 'rejected')
-          ${classFilter !== null ? "AND COALESCE(class_name, '') = ?" : ""}
-          ${titleFilter !== null ? "AND COALESCE(summary_title, '') = ?" : ""}
+          ${exportableFilterSql}
           AND export_ready_version = ${EXPECTED_EXPORT_READY_SQL}
         ORDER BY updated_at DESC, created_at DESC, id DESC
       `).bind(...exportableBindings).all<{ id: string }>(),
@@ -447,8 +463,7 @@ export class D1ReviewReader {
             FROM reviews
             WHERE owner_id = ?
               AND deleting_at IS NULL
-              AND COALESCE(summary_title, '') = ?
-              ${classFilter !== null ? "AND COALESCE(class_name, '') = ?" : ""}
+              ${titleSubmissionFilterSql}
             ORDER BY updated_at DESC, created_at DESC, id DESC
             LIMIT 1001
           `).bind(...titleSubmissionBindings).all<{

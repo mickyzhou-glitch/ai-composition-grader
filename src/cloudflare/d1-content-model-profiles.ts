@@ -227,26 +227,54 @@ export class D1ContentModelProfiles {
       model: string;
       encryptedApiKey: string;
       enabled: boolean;
-      userIds: string[];
+      userIds?: string[];
       now?: Date;
     },
   ): Promise<ContentModelProfileView> {
-    await this.assertUsersExist(input.userIds);
     const nowMs = (input.now ?? new Date()).getTime();
-    const statements: D1PreparedStatement[] = [
-      this.database.prepare(`
-        UPDATE content_model_profiles
-        SET name = ?, base_url = ?, model = ?, encrypted_api_key = ?, enabled = ?, updated_at = ?
-        WHERE id = ?
-      `).bind(
-        input.name,
-        input.baseUrl,
-        input.model,
-        input.encryptedApiKey,
-        input.enabled ? 1 : 0,
-        nowMs,
+    const updateStatement = this.database.prepare(`
+      UPDATE content_model_profiles
+      SET name = ?, base_url = ?, model = ?, encrypted_api_key = ?, enabled = ?, updated_at = ?
+      WHERE id = ?
+    `).bind(
+      input.name,
+      input.baseUrl,
+      input.model,
+      input.encryptedApiKey,
+      input.enabled ? 1 : 0,
+      nowMs,
+      id,
+    );
+
+    if (input.userIds === undefined) {
+      const results = await this.database.batch([
+        updateStatement,
+        this.database.prepare(`
+          SELECT user_id
+          FROM content_model_profile_users
+          WHERE profile_id = ?
+          ORDER BY assigned_at ASC, user_id ASC
+        `).bind(id),
+      ]);
+      if (Number(results[0]?.meta?.changes ?? 0) === 0) {
+        throw new ContentModelProfileError("PROFILE_NOT_FOUND", "专属分析模型规则不存在", 404);
+      }
+      const currentUserIds = ((results[1]?.results ?? []) as Array<{ user_id: string }>).map((row) => row.user_id);
+      return {
         id,
-      ),
+        name: input.name,
+        baseUrl: input.baseUrl,
+        model: input.model,
+        keyConfigured: Boolean(input.encryptedApiKey),
+        enabled: input.enabled,
+        userIds: currentUserIds,
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+    }
+
+    await this.assertUsersExist(input.userIds);
+    const statements: D1PreparedStatement[] = [
+      updateStatement,
       this.database.prepare(`
         DELETE FROM content_model_profile_users WHERE profile_id = ?
       `).bind(id),

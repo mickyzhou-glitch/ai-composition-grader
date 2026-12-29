@@ -186,7 +186,7 @@ describe("设置页", () => {
       baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
       model: "gemini-2.5-pro",
       enabled: false,
-      userIds: ["teacher-1"],
+      userIds: null,
     });
 
     // 删除规则
@@ -257,5 +257,122 @@ describe("设置页", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     const cardA = within(screen.getByRole("form", { name: "专属分析模型 规则 A" }));
     expect(cardA.getByText("适用账号（已选 0 个）")).toBeInTheDocument();
+  });
+
+  it("仅修改规则名称时不传旧账号列表以防抢回已转移账号，显式清空或变更勾选时才提交 userIds 数组", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          vision: { baseUrl: "https://vision.example.com/v1", model: "vision", keyConfigured: true },
+          content: { baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", keyConfigured: true },
+          contentProfiles: [
+            {
+              id: "prof-1",
+              name: "配置 1",
+              baseUrl: "https://p1.example.com/v1",
+              model: "model-1",
+              keyConfigured: true,
+              enabled: true,
+              userIds: ["teacher-1"],
+              updatedAt: "2026-12-16T08:00:00.000Z",
+            },
+            {
+              id: "prof-2",
+              name: "配置 2",
+              baseUrl: "https://p2.example.com/v1",
+              model: "model-2",
+              keyConfigured: true,
+              enabled: true,
+              userIds: [],
+              updatedAt: "2026-12-16T08:00:00.000Z",
+            },
+          ],
+          assignableAccounts: [
+            { id: "teacher-1", username: "teacher01", role: "teacher", enabled: true },
+            { id: "teacher-2", username: "teacher02", role: "teacher", enabled: true },
+          ],
+        },
+      }))
+      // 模拟另一页面已把 teacher-1 转到配置 2 后，旧页面仅改配置 1 名称：后端保留归属并返回最新 userIds: []
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          id: "prof-1",
+          name: "配置 1（重命名）",
+          baseUrl: "https://p1.example.com/v1",
+          model: "model-1",
+          keyConfigured: true,
+          enabled: true,
+          userIds: [],
+          updatedAt: "2026-12-16T09:00:00.000Z",
+        },
+      }))
+      // 显式为配置 1 勾选 teacher-2
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          id: "prof-1",
+          name: "配置 1（重命名）",
+          baseUrl: "https://p1.example.com/v1",
+          model: "model-1",
+          keyConfigured: true,
+          enabled: true,
+          userIds: ["teacher-2"],
+          updatedAt: "2026-12-16T09:05:00.000Z",
+        },
+      }))
+      // 显式取消勾选清空为 []
+      .mockImplementationOnce(() => response({
+        ok: true,
+        data: {
+          id: "prof-1",
+          name: "配置 1（重命名）",
+          baseUrl: "https://p1.example.com/v1",
+          model: "model-1",
+          keyConfigured: true,
+          enabled: true,
+          userIds: [],
+          updatedAt: "2026-12-16T09:10:00.000Z",
+        },
+      }));
+
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    await screen.findByDisplayValue("配置 1");
+    const { within } = await import("@testing-library/react");
+    const card1 = within(screen.getByRole("form", { name: "专属分析模型 配置 1" }));
+    const nameInput = card1.getByLabelText("规则名称");
+    await user.clear(nameInput);
+    await user.type(nameInput, "配置 1（重命名）");
+    await user.click(card1.getByRole("button", { name: "保存规则" }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
+      name: "配置 1（重命名）",
+      baseUrl: "https://p1.example.com/v1",
+      model: "model-1",
+      enabled: true,
+      userIds: null,
+    });
+    const renamedCard1 = within(screen.getByRole("form", { name: "专属分析模型 配置 1（重命名）" }));
+    expect(renamedCard1.getByText("适用账号（已选 0 个）")).toBeInTheDocument();
+
+    // 显式勾选 teacher02 保存
+    await user.click(renamedCard1.getByLabelText(/teacher02/u));
+    await user.click(renamedCard1.getByRole("button", { name: "保存规则" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(JSON.parse((fetchMock.mock.calls[2][1] as RequestInit).body as string)).toMatchObject({
+      userIds: ["teacher-2"],
+    });
+
+    // 显式取消勾选清空全部账号保存 -> 必须发送 userIds: []
+    await user.click(renamedCard1.getByLabelText(/teacher02/u));
+    await user.click(renamedCard1.getByRole("button", { name: "保存规则" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    expect(JSON.parse((fetchMock.mock.calls[3][1] as RequestInit).body as string)).toMatchObject({
+      userIds: [],
+    });
   });
 });

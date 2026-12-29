@@ -116,7 +116,8 @@ export class AdminAccountError extends Error {
       | "ACCOUNT_NOT_FOUND"
       | "USERNAME_TAKEN"
       | "SELF_ACTION_FORBIDDEN"
-      | "LAST_ADMIN_REQUIRED",
+      | "LAST_ADMIN_REQUIRED"
+      | "ACCOUNT_CONFLICT",
     message: string,
     readonly status: number,
   ) {
@@ -600,23 +601,54 @@ export class D1AdminAccounts {
     const removingActiveAdmin = target.role === "admin"
       && target.disabled_at === null
       && (nextRole !== "admin" || nextDisabled);
-    if (removingActiveAdmin) {
-      const enabledAdmins = await this.countEnabledAdmins();
-      if (enabledAdmins <= 1) {
-        throw new AdminAccountError("LAST_ADMIN_REQUIRED", "系统至少需要保留一个启用中的管理员账号", 400);
-      }
-    }
+    const requiresOtherEnabledAdmin = nextRole !== "admin" || nextDisabled;
 
     const nowMs = (input.now ?? new Date()).getTime();
     const nextDisabledAt = nextDisabled ? (target.disabled_at ?? nowMs) : null;
-    const statements: D1PreparedStatement[] = [
-      this.database.prepare(`
-        UPDATE users SET role = ?, disabled_at = ?, updated_at = ? WHERE id = ?
-      `).bind(nextRole, nextDisabledAt, nowMs, target.id),
-    ];
+    const updateResult = await this.database.prepare(`
+      UPDATE users
+      SET role = ?, disabled_at = ?, updated_at = ?
+      WHERE id = ?
+        AND role = ?
+        AND ((? IS NULL AND disabled_at IS NULL) OR disabled_at = ?)
+        AND EXISTS (
+          SELECT 1 FROM users AS actor
+          WHERE actor.id = ? AND actor.role = 'admin' AND actor.disabled_at IS NULL
+        )
+        ${requiresOtherEnabledAdmin ? `AND (
+          NOT (role = 'admin' AND disabled_at IS NULL)
+          OR EXISTS (
+            SELECT 1 FROM users AS other
+            WHERE other.id <> users.id AND other.role = 'admin' AND other.disabled_at IS NULL
+          )
+        )` : ""}
+    `).bind(
+      nextRole,
+      nextDisabledAt,
+      nowMs,
+      target.id,
+      target.role,
+      target.disabled_at,
+      target.disabled_at,
+      input.actor.id,
+    ).run();
 
+    if (Number(updateResult.meta?.changes ?? 0) === 0) {
+      const stillExists = await this.database.prepare(
+        "SELECT id FROM users WHERE id = ?",
+      ).bind(target.id).first<{ id: string }>();
+      if (!stillExists) {
+        throw new AdminAccountError("ACCOUNT_NOT_FOUND", "账号不存在", 404);
+      }
+      if (removingActiveAdmin && (await this.countEnabledAdmins()) <= 1) {
+        throw new AdminAccountError("LAST_ADMIN_REQUIRED", "系统至少需要保留一个启用中的管理员账号", 409);
+      }
+      throw new AdminAccountError("ACCOUNT_CONFLICT", "账号或管理员状态已变更，请刷新后重试", 409);
+    }
+
+    const followUps: D1PreparedStatement[] = [];
     if (nextDisabled && target.disabled_at === null) {
-      statements.push(
+      followUps.push(
         this.database.prepare(`
           UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL
         `).bind(nowMs, target.id),
@@ -626,7 +658,7 @@ export class D1AdminAccounts {
         `).bind(target.id, JSON.stringify({ by: input.actor.username }), nowMs),
       );
     } else if (!nextDisabled && target.disabled_at !== null) {
-      statements.push(
+      followUps.push(
         this.database.prepare(`
           INSERT INTO security_events (user_id, event_type, metadata, created_at)
           VALUES (?, 'account_enabled', ?, ?)
@@ -635,7 +667,7 @@ export class D1AdminAccounts {
     }
 
     if (nextRole !== target.role) {
-      statements.push(
+      followUps.push(
         this.database.prepare(`
           INSERT INTO security_events (user_id, event_type, metadata, created_at)
           VALUES (?, 'role_updated', ?, ?)
@@ -643,7 +675,9 @@ export class D1AdminAccounts {
       );
     }
 
-    await this.database.batch(statements);
+    if (followUps.length > 0) {
+      await this.database.batch(followUps);
+    }
   }
 
   async resetPassword(input: {

@@ -740,7 +740,10 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
         if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
           return apiError("VALIDATION_ERROR", "启用状态参数无效", 400);
         }
-        const userIds = normalizeProfileUserIds(body.userIds);
+        // `userIds` 为 undefined 或 null 表示仅修改模型元数据，不触碰账号归属表（前端发 null 可防止旧版后端回滚时误把 undefined 当 [] 清空账号）。
+        const userIds = body.userIds === undefined || body.userIds === null
+          ? undefined
+          : normalizeProfileUserIds(body.userIds);
         if (body.apiKey !== undefined && typeof body.apiKey !== "string") {
           return apiError("VALIDATION_ERROR", "请求参数无效", 400);
         }
@@ -774,7 +777,7 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
           model: candidate.model,
           encryptedApiKey,
           enabled: body.enabled ?? (existing.enabled === 1),
-          userIds,
+          ...(userIds !== undefined ? { userIds } : {}),
         });
         return Response.json({ ok: true, data: updated });
       } catch (error) {

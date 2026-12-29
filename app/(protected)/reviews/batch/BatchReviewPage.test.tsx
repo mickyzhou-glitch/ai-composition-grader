@@ -562,23 +562,6 @@ describe("BatchReviewPage", () => {
     expect(screen.queryByRole("button", { name: /张小明/u })).not.toBeInTheDocument();
   });
 
-  it("退回已落库但派发失败时移出本地审核队列，避免继续审核旧报告", async () => {
-    const fetchMock = mockReviewApi([queueItem("review-1", "张小明", 2)]);
-    const original = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input, init) => String(input).endsWith("/revision-request")
-      ? Promise.resolve(Response.json({ ok: false, error: { code: "QUEUE_DISPATCH_FAILED", message: "任务提交失败" } }, { status: 503 }))
-      : original(input, init));
-    const user = userEvent.setup();
-    render(<BatchReviewPage />);
-    await screen.findByRole("heading", { name: "张小明" });
-    await user.click(screen.getByRole("button", { name: "不合适" }));
-    await user.type(screen.getByRole("textbox", { name: "内容建议（仅当前文章）" }), "修改开头");
-    await user.click(screen.getByRole("button", { name: "提交后台修改并继续" }));
-    expect(await screen.findByRole("heading", { name: "待审核队列已完成" })).toBeVisible();
-    expect(screen.getByRole("status")).toHaveTextContent("作文未加入待审核队列");
-    expect(screen.queryByRole("button", { name: /张小明/u })).not.toBeInTheDocument();
-  });
-
   it("keeps the current essay, dialog, and fields when revision request fails", async () => {
     mockReviewApi([queueItem("review-1", "张小明", 2)]);
     const fetchMock = vi.mocked(globalThis.fetch);

@@ -23,7 +23,7 @@ import { ExportMenu } from "../../../components/ExportMenu";
 import { usePendingRules } from "../../../components/PendingRulesContext";
 import { RevisionRequestDialog } from "../../../components/RevisionRequestDialog";
 import { ReviewExportList } from "../../../components/ReviewExportList";
-import { ApiError, apiFetch, errorMessage } from "../../../lib/api";
+import { apiFetch, errorMessage } from "../../../lib/api";
 import { downloadReviewArchive, type ExportFormat } from "../../../lib/review-export";
 import { exportEligibility, filterReviewsByStudentName, isReviewedPendingExport, reviewPrefetchWindow, toReviewSummary } from "../../../lib/review-queue";
 import type { PublicAnalysisJobView, ReviewSummaryView, RevisionRequestResult, ReviewView } from "../../../lib/types";
@@ -736,13 +736,7 @@ export function BatchReviewPage() {
       }
       removeReturnedReview(targetReview.id);
     } catch (caught) {
-      // 此错误只在服务端已保存退回意见并把派发失败写回数据库后返回。
-      if (caught instanceof ApiError && caught.code === "QUEUE_DISPATCH_FAILED") {
-        removeReturnedReview(targetReview.id);
-        setRevisionNotice("退回意见已保存，后台任务提交失败。作文未加入待审核队列，请在首页重新分析。");
-      } else {
-        setRevisionError(errorMessage(caught));
-      }
+      setRevisionError(errorMessage(caught));
     } finally {
       setRevisionSubmitting(false);
     }

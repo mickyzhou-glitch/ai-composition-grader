@@ -370,27 +370,6 @@ describe("D1Reanalysis", () => {
     expect(readReviewGuidance(singleGuidance).current).toBe("[内容建议]\n结尾再点题");
   });
 
-  it("Queue 投递补偿只处理仍 queued 且仍由目标 job 占用的记录", async () => {
-    const statements: Array<D1ReanalysisStatement & { sql: string; bindings: unknown[] }> = [];
-    const database = {
-      prepare: vi.fn((sql: string) => {
-        const prepared = statement(sql) as D1ReanalysisStatement & { sql: string; bindings: unknown[] };
-        statements.push(prepared);
-        return prepared;
-      }),
-      batch: vi.fn(async (batchStatements: D1ReanalysisStatement[]) =>
-        batchStatements.map(() => ({ meta: { changes: 1 } }))),
-    } as unknown as D1Database;
-
-    await new D1Reanalysis(database).markDispatchFailed(OWNER, ["job-1"]);
-
-    expect(database.batch).toHaveBeenCalledOnce();
-    expect(statements[0].sql).toContain("status = 'queued'");
-    expect(statements[0].sql).toContain("QUEUE_DISPATCH_FAILED");
-    expect(statements[1].sql).toContain("analysis_run_id = ?");
-    expect(statements[1].sql).toContain("status = 'analyzing'");
-  });
-
   it("识别原文缺失或失效但原图还在时仍可重新分析", async () => {
     const database = {
       prepare: vi.fn((sql: string) => {
