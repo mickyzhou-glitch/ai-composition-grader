@@ -1177,9 +1177,9 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     const imagesMatch = /^\/api\/reviews\/([^/]+)\/images$/u.exec(url.pathname);
     if (imagesMatch && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      const reviewId = decodeURIComponent(imagesMatch[1]);
+      if (!reanalysisRouteIdPattern.test(reviewId)) return apiError("VALIDATION_ERROR", "图片上传参数无效", 400);
       try {
-        const reviewId = decodeURIComponent(imagesMatch[1]);
-        if (!reanalysisRouteIdPattern.test(reviewId)) return apiError("VALIDATION_ERROR", "图片上传参数无效", 400);
         const form = await request.formData();
         const expectedRevision = Number(form.get("expectedRevision"));
         const files = form.getAll("images");
@@ -1231,8 +1231,16 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
             { headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
           );
         } catch (error) {
-          await deleteUnreferencedImages(env, user.id, reviewId, prepared.map(({ path }) => path));
           const code = error instanceof Error ? error.message : null;
+          // 仅在明确未提交错误时回查并清理本次新上传对象；未知/网络/D1 瞬时异常可能存在晚提交窗口，宁留孤儿对象也不误删。
+          if (
+            code === "REVISION_CONFLICT"
+            || code === "PRIVACY_CONFIRMATION_REQUIRED"
+            || code === "REVIEW_NOT_FOUND"
+            || code === "IMAGE_COUNT_INVALID"
+          ) {
+            await deleteUnreferencedImages(env, user.id, reviewId, prepared.map(({ path }) => path));
+          }
           if (code === "REVISION_CONFLICT") return apiError(code, "作文状态已更新，请刷新后重试", 409);
           if (code === "PRIVACY_CONFIRMATION_REQUIRED") return apiError(code, "请先确认真实作文上传说明", 400);
           if (code === "REVIEW_NOT_FOUND") return apiError(code, "批改记录不存在", 404);
@@ -1302,8 +1310,8 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     const analyzeMatch = /^\/api\/reviews\/([^/]+)\/analyze$/u.exec(url.pathname);
     if (analyzeMatch && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      const reviewId = decodeURIComponent(analyzeMatch[1]);
       try {
-        const reviewId = decodeURIComponent(analyzeMatch[1]);
         const input = request.headers.get("content-type")?.includes("application/json")
           ? await request.json().catch(() => { throw new InvalidAnalysisInputError(); })
           : undefined;
@@ -1340,9 +1348,9 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     const samplesRewriteMatch = /^\/api\/reviews\/([^/]+)\/sample-paragraphs\/regenerate$/u.exec(url.pathname);
     if (paragraphRewriteMatch && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      const reviewId = decodeURIComponent(paragraphRewriteMatch[1]);
+      const paragraphId = decodeURIComponent(paragraphRewriteMatch[2]);
       try {
-        const reviewId = decodeURIComponent(paragraphRewriteMatch[1]);
-        const paragraphId = decodeURIComponent(paragraphRewriteMatch[2]);
         const body = paragraphRewriteSchema.parse(await request.json());
         const review = await new D1ReviewReader(env.DB).get(user.id, reviewId) as ReviewView | null;
         if (!review) return apiError("REVIEW_NOT_FOUND", "批改记录不存在", 404);
@@ -1408,8 +1416,9 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     }
     if (sampleRewriteMatch && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      const reviewId = decodeURIComponent(sampleRewriteMatch[1]);
       try {
-        const review = await new D1ReviewReader(env.DB).get(user.id, decodeURIComponent(sampleRewriteMatch[1])) as ReviewView | null;
+        const review = await new D1ReviewReader(env.DB).get(user.id, reviewId) as ReviewView | null;
         const index = Number(sampleRewriteMatch[2]);
         if (!review?.report) return apiError("IMAGES_REQUIRED", "请先完成作文分析", 422);
         if (!isLegacyEvaluationReport(review.report)) return apiError("UNSUPPORTED_REPORT_VERSION", "逐段批改报告不支持示范段落重写", 409);
@@ -1420,16 +1429,18 @@ async function handleFetch(request: Request, env: WorkerEnv, ctx?: ExecutionCont
     }
     if (feedbackRewriteMatch && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      const reviewId = decodeURIComponent(feedbackRewriteMatch[1]);
       try {
-        const review = await new D1ReviewReader(env.DB).get(user.id, decodeURIComponent(feedbackRewriteMatch[1])) as ReviewView | null;
+        const review = await new D1ReviewReader(env.DB).get(user.id, reviewId) as ReviewView | null;
         if (!review?.report) return apiError("IMAGES_REQUIRED", "请先完成作文分析", 422);
         return Response.json({ ok: true, data: await new OpenAIReviewAdapter(workerAiSettings(env, user.id), { clientFactory: createWorkerOpenAIClient }).rewriteFeedback({ config: review.config, report: review.report, section: feedbackRewriteMatch[2] as "strengths" | "improvements" }) });
       } catch { return apiError("AI_REQUEST_FAILED", "评语重新生成失败", 502); }
     }
     if (samplesRewriteMatch && request.method === "POST") {
       if (!user) return apiError("UNAUTHENTICATED", "Authentication required", 401);
+      const reviewId = decodeURIComponent(samplesRewriteMatch[1]);
       try {
-        const review = await new D1ReviewReader(env.DB).get(user.id, decodeURIComponent(samplesRewriteMatch[1])) as ReviewView | null;
+        const review = await new D1ReviewReader(env.DB).get(user.id, reviewId) as ReviewView | null;
         if (!review?.report) return apiError("IMAGES_REQUIRED", "请先完成作文分析", 422);
         if (!isLegacyEvaluationReport(review.report)) return apiError("UNSUPPORTED_REPORT_VERSION", "逐段批改报告不支持示范段落重写", 409);
         const body = await request.json() as { instruction?: unknown };

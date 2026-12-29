@@ -1276,6 +1276,16 @@ describe("重新分析与旧报告保护", () => {
     expect(files.delete).not.toHaveBeenCalled();
   });
 
+  it("换图遇到未知 D1 瞬时异常时，即使当前 D1 暂无引用也不删新图，消除晚提交误删窗口", async () => {
+    const { db, files, objects, upload, liveKeys } = await imageUpload();
+    vi.spyOn(db, "batch").mockRejectedValueOnce(new Error("D1 network timeout"));
+    expect((await upload()).status).toBe(500);
+    const key = files.put.mock.calls[0][0];
+    expect(liveKeys()).not.toContain(key);
+    expect(objects.has(key)).toBe(true);
+    expect(files.delete).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("换图冲突只在明确无引用时清理上传，回查失败=%s", async (fail) => {
     const { db, files, objects, upload, revision } = await imageUpload();
     const prepare = db.prepare.bind(db);

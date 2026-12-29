@@ -534,13 +534,37 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
         const expired = () => new DOMException("AI request deadline exceeded", "TimeoutError");
         if (end <= start) throw expired();
         const signal = AbortSignal.timeout(end - start);
-        const waitForRetry = async (response: Response | null, attempt: number) => {
+        let lastRetryableUpstreamError: unknown;
+        const isAbortOrTimeoutError = (error: unknown) => {
+          if (!error || typeof error !== "object") return false;
+          const name = "name" in error ? String(error.name) : "";
+          return name === "TimeoutError" || name === "AbortError";
+        };
+        const buildUpstreamError = async (response: Response) => {
+          const payload = await responsePayload(response);
+          const detail = upstreamErrorDetail(payload, UPSTREAM_DETAIL_LIMIT, options.apiKey);
+          return Object.assign(new Error("AI upstream request failed"), {
+            status: response.status,
+            code: safeProviderCode(payload, options.apiKey),
+            ...(detail ? { error: { message: detail } } : {}),
+          });
+        };
+        const waitForRetry = async (
+          response: Response | null,
+          attempt: number,
+          retryError: unknown,
+          preserveOnTimeout: boolean,
+        ) => {
           const delay = retryDelayMs(response, attempt, options.timeout);
-          if (signal.aborted || Date.now() + delay >= end) throw expired();
+          if (signal.aborted || Date.now() + delay >= end) throw retryError;
+          if (preserveOnTimeout) lastRetryableUpstreamError = retryError;
           if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+          if (signal.aborted || Date.now() >= end) throw retryError;
         };
         for (let attempt = 0; ; attempt += 1) {
-          if (signal.aborted || (attempt > 0 && Date.now() >= end)) throw expired();
+          if (signal.aborted || (attempt > 0 && Date.now() >= end)) {
+            throw lastRetryableUpstreamError ?? expired();
+          }
           const geminiSpec = useStream
             ? buildGeminiNativeStreamSpec(options.baseURL, options.apiKey, requestObject, geminiThinkingMode)
             : null;
@@ -558,16 +582,19 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
               signal,
             });
           } catch (error) {
+            if (isAbortOrTimeoutError(error) && lastRetryableUpstreamError !== undefined) {
+              throw lastRetryableUpstreamError;
+            }
             if (attempt < maxRetries && !signal.aborted && isTransientFetchFailure(error)) {
-              await waitForRetry(null, attempt);
+              await waitForRetry(null, attempt, error, false);
               continue;
             }
             throw error;
           }
 
           if (!response.ok && attempt < maxRetries && RETRYABLE_UPSTREAM_STATUSES.has(response.status)) {
-            await response.body?.cancel().catch(() => undefined);
-            await waitForRetry(response, attempt);
+            const upstreamError = await buildUpstreamError(response);
+            await waitForRetry(response, attempt, upstreamError, true);
             continue;
           }
 
@@ -599,15 +626,19 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
             try {
               return await readSseChatCompletion(response, options.apiKey);
             } catch (error) {
+              if (isAbortOrTimeoutError(error) && lastRetryableUpstreamError !== undefined) {
+                throw lastRetryableUpstreamError;
+              }
               const errStatus = typeof (error as { status?: unknown })?.status === "number"
                 ? (error as { status: number }).status
                 : undefined;
+              const isRetryableStatus = errStatus !== undefined && RETRYABLE_UPSTREAM_STATUSES.has(errStatus);
               if (
                 attempt < maxRetries
                 && !signal.aborted
-                && (isTransientFetchFailure(error) || (errStatus !== undefined && RETRYABLE_UPSTREAM_STATUSES.has(errStatus)))
+                && (isTransientFetchFailure(error) || isRetryableStatus)
               ) {
-                await waitForRetry(null, attempt);
+                await waitForRetry(null, attempt, error, isRetryableStatus);
                 continue;
               }
               throw error;
@@ -616,6 +647,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
 
           const payload = await responsePayload(response);
           if (typeof payload !== "object" || payload === null || !("choices" in payload) || !Array.isArray(payload.choices)) {
+            if (signal.aborted) throw lastRetryableUpstreamError ?? expired();
             throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });
           }
           return payload as { choices: Array<{ message: { content: string | null } }> };

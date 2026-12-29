@@ -29,6 +29,76 @@ describe("createWorkerOpenAIClient", () => {
     }
   });
 
+  it("临近截止返回 503 或首次 524 后重试超时时保留上游状态码，无上游错误耗尽预算时才抛 TimeoutError", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const fetchMock = vi.fn<typeof fetch>()
+      // ① 临近截止返回 503：剩余 200ms 不足默认 500ms 退避，必须抛回保留 503 的上游错误而非 TimeoutError
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(180_800);
+        return new Response(JSON.stringify({
+          error: { message: "Service temporarily overloaded", code: "overloaded" },
+        }), { status: 503, headers: { "content-type": "application/json" } });
+      })
+      // ② 首次返回 524（仍有预算进入重试），但第二次请求命中截止时间抛出 TimeoutError -> 保留 524 供队列自动重试
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(100_000);
+        return new Response("A timeout occurred", {
+          status: 524,
+          headers: { "content-type": "text/plain", "retry-after": "0" },
+        });
+      })
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(181_000);
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      })
+      // ③-a 首次请求本身超时且无更早可重试上游错误时，仍抛 TimeoutError
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(181_000);
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = createWorkerOpenAIClient({
+        apiKey: "test",
+        baseURL: "https://gateway.test/v1",
+        timeout: 180_000,
+        deadlineMs: 200_000,
+        maxRetries: 1,
+      });
+
+      await expect(client.chat.completions.create({})).rejects.toMatchObject({
+        message: "AI upstream request failed",
+        status: 503,
+        code: "overloaded",
+        error: { message: "Service temporarily overloaded" },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      now.mockReturnValue(1_000);
+      await expect(client.chat.completions.create({})).rejects.toMatchObject({
+        message: "AI upstream request failed",
+        status: 524,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // ③ 无更早可重试上游错误时：请求本身超时或预算已耗尽均抛 TimeoutError
+      now.mockReturnValue(1_000);
+      await expect(client.chat.completions.create({})).rejects.toMatchObject({
+        name: "TimeoutError",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+
+      now.mockReturnValue(200_000);
+      await expect(client.chat.completions.create({})).rejects.toMatchObject({
+        name: "TimeoutError",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      now.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("只发送 OpenAI 兼容网关所需的认证与 JSON 请求头", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
       choices: [{ message: { content: "{}" } }],

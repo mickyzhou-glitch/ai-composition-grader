@@ -283,13 +283,29 @@ describe("Cloudflare Worker", () => {
     enqueue.mockRestore();
   });
 
-  it("analyze 路由拒绝错误的模式和无效 JSON", async () => {
+  it("analyze 路由拒绝错误的模式、无效 JSON 和畸形 URL 编码路径", async () => {
     for (const body of ['{"mode":"bad"}', '{']) {
       const response = await worker.fetch(new Request("https://grader.workers.dev/api/reviews/review-1/analyze", {
         method: "POST", headers: { cookie: "__Host-zuowen_session=session-token", "content-type": "application/json" }, body,
       }), workerEnv(() => new Response("asset"), authenticatedDatabase()) as never);
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+    }
+    for (const pathname of [
+      "/api/reviews/%zz/analyze",
+      "/api/reviews/%zz/images",
+      "/api/reviews/%zz/paragraph-reviews/paragraph-1",
+    ]) {
+      const malformed = await worker.fetch(new Request(`https://grader.workers.dev${pathname}`, {
+        method: "POST",
+        headers: { cookie: "__Host-zuowen_session=session-token", "content-type": "application/json" },
+        body: "{}",
+      }), workerEnv(() => new Response("asset"), authenticatedDatabase()) as never);
+      expect(malformed.status).toBe(400);
+      await expect(malformed.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "VALIDATION_ERROR" },
+      });
     }
   });
 
@@ -1557,6 +1573,51 @@ describe("Cloudflare Worker", () => {
       "users/teacher-1/reviews/review-1/images/old-2.jpg",
     ]);
     replace.mockRestore();
+  });
+
+  it("换图异常仅在明确 REVISION_CONFLICT 且无引用时删新图，未知或 D1 瞬时异常即使无引用也不删新图", async () => {
+    const { D1ImageWriter } = await import("../src/cloudflare/d1-image-writer");
+    const makeRequest = () => {
+      const form = new FormData();
+      form.set("expectedRevision", "2");
+      form.set("privacyConfirmed", "true");
+      form.set("privacyNoticeVersion", "2026-07-22");
+      form.set("imageMeta", JSON.stringify([{ width: 800, height: 1000 }]));
+      form.append("images", new File([new Uint8Array([0xff, 0xd8, 0xff])], "page1.jpg", { type: "image/jpeg" }));
+      const request = new Request("https://grader.workers.dev/api/reviews/review-1/images", {
+        method: "POST",
+        headers: { cookie: "__Host-zuowen_session=session-token" },
+      });
+      vi.spyOn(request, "formData").mockResolvedValue(form);
+      return request;
+    };
+
+    const conflictFiles = { put: vi.fn().mockResolvedValue(undefined), delete: vi.fn().mockResolvedValue(undefined) };
+    const conflictReplace = vi.spyOn(D1ImageWriter.prototype, "replace").mockRejectedValueOnce(new Error("REVISION_CONFLICT"));
+    const conflictRes = await worker.fetch(
+      makeRequest(),
+      Object.assign(workerEnv(() => new Response("asset"), authenticatedDatabase()), { FILES: conflictFiles }) as never,
+    );
+    expect(conflictRes.status).toBe(409);
+    await expect(conflictRes.json()).resolves.toMatchObject({ ok: false, error: { code: "REVISION_CONFLICT" } });
+    expect(conflictFiles.put).toHaveBeenCalledOnce();
+    expect(conflictFiles.delete).toHaveBeenCalledWith([conflictFiles.put.mock.calls[0]![0]]);
+    conflictReplace.mockRestore();
+
+    // D1 瞬时异常 / 未知异常：authenticatedDatabase 的 unreferenced 回查默认返回 1（暂无引用），但绝不能执行 R2.delete
+    const transientFiles = { put: vi.fn().mockResolvedValue(undefined), delete: vi.fn().mockResolvedValue(undefined) };
+    const transientDb = authenticatedDatabase();
+    const transientReplace = vi.spyOn(D1ImageWriter.prototype, "replace").mockRejectedValueOnce(new Error("D1_TRANSIENT_TIMEOUT"));
+    const transientRes = await worker.fetch(
+      makeRequest(),
+      Object.assign(workerEnv(() => new Response("asset"), transientDb), { FILES: transientFiles }) as never,
+    );
+    expect(transientRes.status).toBe(500);
+    await expect(transientRes.json()).resolves.toMatchObject({ ok: false, error: { code: "IMAGE_WRITE_UNKNOWN" } });
+    expect(transientFiles.put).toHaveBeenCalledOnce();
+    expect(transientFiles.delete).not.toHaveBeenCalled();
+    expect(transientDb.prepare.mock.calls.some(([sql]) => sql.includes("AS unreferenced"))).toBe(false);
+    transientReplace.mockRestore();
   });
 
   it("跨站 Origin 或 Sec-Fetch-Site=cross-site 的业务写请求被 403 拦截，且所有 API 响应统一带 nosniff 与 no-store", async () => {
