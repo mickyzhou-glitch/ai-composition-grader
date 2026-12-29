@@ -598,9 +598,6 @@ export class D1AdminAccounts {
         throw new AdminAccountError("SELF_ACTION_FORBIDDEN", "不能取消当前登录账号的管理员权限", 400);
       }
     }
-    const removingActiveAdmin = target.role === "admin"
-      && target.disabled_at === null
-      && (nextRole !== "admin" || nextDisabled);
     const requiresOtherEnabledAdmin = nextRole !== "admin" || nextDisabled;
 
     const nowMs = (input.now ?? new Date()).getTime();
@@ -720,16 +717,60 @@ export class D1AdminAccounts {
       }
     }
 
+    statements.push(
+      this.database.prepare(`
+        SELECT
+          (SELECT id FROM users WHERE id = ?) AS target_id,
+          (SELECT role FROM users WHERE id = ?) AS target_role,
+          (SELECT disabled_at FROM users WHERE id = ?) AS target_disabled_at,
+          (SELECT id FROM users WHERE id = ?) AS actor_id,
+          (SELECT role FROM users WHERE id = ?) AS actor_role,
+          (SELECT disabled_at FROM users WHERE id = ?) AS actor_disabled_at,
+          EXISTS (
+            SELECT 1 FROM users
+            WHERE role = 'admin' AND disabled_at IS NULL AND id <> ?
+          ) AS has_other_enabled_admin
+      `).bind(
+        target.id,
+        target.id,
+        target.id,
+        input.actor.id,
+        input.actor.id,
+        input.actor.id,
+        target.id,
+      ),
+    );
+
     const outcomes = await this.database.batch(statements);
     if (Number(outcomes[0]?.meta?.changes ?? 0) === 0) {
-      const stillExists = await this.database.prepare(
-        "SELECT id FROM users WHERE id = ?",
-      ).bind(target.id).first<{ id: string }>();
-      if (!stillExists) {
+      const diag = (outcomes[outcomes.length - 1]?.results?.[0] ?? null) as {
+        target_id: string | null;
+        target_role: UserRole | null;
+        target_disabled_at: number | null;
+        actor_id: string | null;
+        actor_role: UserRole | null;
+        actor_disabled_at: number | null;
+        has_other_enabled_admin: number | null;
+      } | null;
+      if (!diag?.target_id) {
         throw new AdminAccountError("ACCOUNT_NOT_FOUND", "账号不存在", 404);
       }
-      if (removingActiveAdmin && (await this.countEnabledAdmins()) <= 1) {
+      if (!diag.actor_id) {
+        throw new AdminAccountError("ACCOUNT_CONFLICT", "账号或管理员状态已变更，请刷新后重试", 409);
+      }
+      if (diag.target_role !== target.role || diag.target_disabled_at !== target.disabled_at) {
+        throw new AdminAccountError("ACCOUNT_CONFLICT", "账号或管理员状态已变更，请刷新后重试", 409);
+      }
+      if (
+        requiresOtherEnabledAdmin
+        && diag.target_role === "admin"
+        && diag.target_disabled_at === null
+        && Number(diag.has_other_enabled_admin ?? 0) === 0
+      ) {
         throw new AdminAccountError("LAST_ADMIN_REQUIRED", "系统至少需要保留一个启用中的管理员账号", 409);
+      }
+      if (diag.actor_role !== "admin" || diag.actor_disabled_at !== null) {
+        throw new AdminAccountError("ACCOUNT_CONFLICT", "账号或管理员状态已变更，请刷新后重试", 409);
       }
       throw new AdminAccountError("ACCOUNT_CONFLICT", "账号或管理员状态已变更，请刷新后重试", 409);
     }
@@ -971,12 +1012,5 @@ export class D1AdminAccounts {
       throw new AdminAccountError("ACCOUNT_NOT_FOUND", "账号不存在", 404);
     }
     return row;
-  }
-
-  private async countEnabledAdmins(): Promise<number> {
-    const row = await this.database.prepare(
-      "SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND disabled_at IS NULL",
-    ).first<{ count: number }>();
-    return Number(row?.count ?? 0);
   }
 }

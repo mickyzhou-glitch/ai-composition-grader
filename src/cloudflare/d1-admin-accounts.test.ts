@@ -883,4 +883,130 @@ describe("D1AdminAccounts & handleWorkerAdmin", () => {
       sqlite.close();
     }
   });
+
+  it("classifies interleaved demote-before-disable of one of two admins as ACCOUNT_CONFLICT (not LAST_ADMIN_REQUIRED) and allows retry to succeed", async () => {
+    const sqlite = migratedDatabase();
+    try {
+      sqlite.prepare("DELETE FROM users").run();
+      const baseDb = d1Shim(sqlite);
+      const sessions = new D1SessionRepository(baseDb);
+
+      const insertUser = sqlite.prepare(`
+        INSERT INTO users (id, username, password_hash, role, must_change_password, disabled_at, created_at, updated_at)
+        VALUES (?, ?, '!proof-only', 'admin', 0, NULL, ?, ?)
+      `);
+      insertUser.run("admin-a", "admin_a", NOW_MS, NOW_MS);
+      insertUser.run("admin-b", "admin_b", NOW_MS, NOW_MS);
+
+      await sessions.create({
+        id: "sess-b",
+        userId: "admin-b",
+        tokenHash: "tok-b",
+        expiresAt: new Date(NOW_MS + 3_600_000),
+        now: NOW,
+      });
+
+      // Intercept Request 1 (admin-a disabling admin-b) right after its pre-read and before its db.batch executes:
+      // Request 2 (admin-a demoting admin-b to teacher) commits 200 in between.
+      let injectedInterleavedDemote = false;
+      const interleavedDb: D1Database = {
+        prepare: baseDb.prepare.bind(baseDb),
+        batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+          if (!injectedInterleavedDemote) {
+            injectedInterleavedDemote = true;
+            const demoteRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-b", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ role: "teacher" }),
+            }), {
+              user: { id: "admin-a", username: "admin_a", role: "admin", mustChangePassword: false },
+              database: baseDb,
+              proofEncryptionKey: KEY_B64,
+            });
+            expect(demoteRes?.status).toBe(200);
+          }
+          return baseDb.batch<T>(statements);
+        },
+      } as D1Database;
+
+      // Request 1 must fail with 409 ACCOUNT_CONFLICT (never LAST_ADMIN_REQUIRED) and leave admin-b enabled with intact session
+      const staleDisableRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-b", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ disabled: true }),
+      }), {
+        user: { id: "admin-a", username: "admin_a", role: "admin", mustChangePassword: false },
+        database: interleavedDb,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(staleDisableRes?.status).toBe(409);
+      const stalePayload = await staleDisableRes!.json() as { ok: boolean; error: { code: string } };
+      expect(stalePayload.ok).toBe(false);
+      expect(stalePayload.error.code).toBe("ACCOUNT_CONFLICT");
+      expect(stalePayload.error.code).not.toBe("LAST_ADMIN_REQUIRED");
+
+      expect(sqlite.prepare("SELECT role, disabled_at FROM users WHERE id = 'admin-b'").get()).toEqual({
+        role: "teacher",
+        disabled_at: null,
+      });
+      expect(sqlite.prepare("SELECT revoked_at FROM sessions WHERE id = 'sess-b'").get()).toEqual({ revoked_at: null });
+      expect(sqlite.prepare(
+        "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-b' AND event_type = 'account_disabled'",
+      ).get()).toEqual({ count: 0 });
+
+      // Retrying Request 1 now sees admin-b as teacher and succeeds with 200
+      const retryDisableRes = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-b", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ disabled: true }),
+      }), {
+        user: { id: "admin-a", username: "admin_a", role: "admin", mustChangePassword: false },
+        database: baseDb,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(retryDisableRes?.status).toBe(200);
+      expect(
+        (sqlite.prepare("SELECT disabled_at FROM users WHERE id = 'admin-b'").get() as { disabled_at: number | null }).disabled_at,
+      ).not.toBeNull();
+      expect(
+        (sqlite.prepare("SELECT revoked_at FROM sessions WHERE id = 'sess-b'").get() as { revoked_at: number | null }).revoked_at,
+      ).not.toBeNull();
+      expect(sqlite.prepare(
+        "SELECT COUNT(*) AS count FROM security_events WHERE user_id = 'admin-b' AND event_type = 'account_disabled'",
+      ).get()).toEqual({ count: 1 });
+
+      // Truly attempting to disable or demote the sole remaining enabled admin (admin-a) still returns 409 LAST_ADMIN_REQUIRED
+      const lastAdminDisable = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-a", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ disabled: true }),
+      }), {
+        user: { id: "admin-b", username: "admin_b", role: "admin", mustChangePassword: false },
+        database: baseDb,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(lastAdminDisable?.status).toBe(409);
+      await expect(lastAdminDisable!.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "LAST_ADMIN_REQUIRED" },
+      });
+
+      const lastAdminDemote = await handleWorkerAdmin(new Request("https://grader.example/api/admin/accounts/admin-a", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ role: "teacher" }),
+      }), {
+        user: { id: "admin-b", username: "admin_b", role: "admin", mustChangePassword: false },
+        database: baseDb,
+        proofEncryptionKey: KEY_B64,
+      });
+      expect(lastAdminDemote?.status).toBe(409);
+      await expect(lastAdminDemote!.json()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "LAST_ADMIN_REQUIRED" },
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
 });
