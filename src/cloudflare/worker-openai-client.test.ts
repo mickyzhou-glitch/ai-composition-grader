@@ -28,17 +28,103 @@ describe("队列直连 DeepSeek Flash 的响应开销", () => {
     }
   });
 
+  function broken(error: Error, status = 200) {
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"choices":')); },
+      pull(controller) { controller.error(error); },
+    }), { status, headers: { "retry-after": "0" } });
+  }
+
+  it("2xx 读到一半断连共用原信号与重试次数", async () => {
+    const upstream = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(broken(new Error("network")))
+      .mockResolvedValueOnce(Response.json({ choices: [] }))
+      .mockImplementation(async () => broken(new TypeError("network")));
+    try {
+      const client = createQueueOpenAIClient(options);
+      await expect(client.chat.completions.create(input)).resolves.toEqual({ choices: [] });
+      expect(upstream.mock.calls[0][1]?.signal).toBe(upstream.mock.calls[1][1]?.signal);
+      await expect(client.chat.completions.create(input)).rejects.toMatchObject({ code: "stream_incomplete" });
+      expect(upstream).toHaveBeenCalledTimes(4);
+    } finally {
+      upstream.mockRestore();
+    }
+  });
+
+  it("断流不能跨越总截止时间", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(100);
+    const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      now.mockReturnValue(200);
+      return broken(new Error("network"));
+    });
+    try {
+      await expect(createQueueOpenAIClient({ ...options, deadlineMs: 200 }).chat.completions.create(input))
+        .rejects.toMatchObject({ name: "TimeoutError" });
+      expect(upstream).toHaveBeenCalledOnce();
+    } finally {
+      upstream.mockRestore();
+      now.mockRestore();
+    }
+  });
+
+  it.each([
+    [() => new Response("{"), { code: "invalid_response" }],
+    [() => broken(new DOMException("stop", "AbortError")), { name: "AbortError" }],
+    [() => broken(new DOMException("stop", "TimeoutError")), { name: "TimeoutError" }],
+    [() => broken(new TypeError("network"), 403), { status: 403 }],
+  ] as const)("无效 JSON、取消、超时、非 2xx 断流不重试 %#", async (response, error) => {
+    const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async () => response());
+    try {
+      await expect(createQueueOpenAIClient(options).chat.completions.create(input)).rejects.toMatchObject(error);
+      expect(upstream).toHaveBeenCalledOnce();
+    } finally {
+      upstream.mockRestore();
+    }
+  });
+
+  it("读取前已经锁定的响应不是断流，不消耗重试", async () => {
+    const response = Response.json({ choices: [] });
+    const reader = response.body!.getReader();
+    const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+    try {
+      await expect(createQueueOpenAIClient(options).chat.completions.create(input)).rejects.toBeInstanceOf(TypeError);
+      expect(upstream).toHaveBeenCalledOnce();
+    } finally {
+      reader.releaseLock();
+      upstream.mockRestore();
+    }
+  });
+
+  it("失去任务所有权后即使连接抛出网络异常也不重发", async () => {
+    const ownership = new AbortController();
+    const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      ownership.abort();
+      return broken(new TypeError("network"));
+    });
+    try {
+      const client = createQueueOpenAIClient(options, ownership.signal);
+      await expect(client.chat.completions.create(input)).rejects.toMatchObject({ name: "AbortError" });
+      expect(upstream.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(upstream).toHaveBeenCalledOnce();
+    } finally {
+      upstream.mockRestore();
+    }
+  });
+
   it("遇 524 只在原重试额度和同一截止时间内切回 SSE，不能再触发 400 降级", async () => {
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response("", { status: 524, headers: { "retry-after": "0" } }))
       .mockResolvedValueOnce(Response.json({ error: { message: "stream unsupported" } }, { status: 400 }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.stubGlobal("fetch", fetchMock);
     try {
       const client = createQueueOpenAIClient({ ...options, deadlineMs: Date.now() + 10_000 });
       await expect(client.chat.completions.create(input)).rejects.toMatchObject({ status: 400 });
       expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).stream)).toEqual([false, true]);
       expect(fetchMock.mock.calls[0][1]?.signal).toBe(fetchMock.mock.calls[1][1]?.signal);
+      expect(warn.mock.calls).toEqual([[JSON.stringify({ event: "analysis_flash_sse_fallback", status: 524, retry: 1 })]]);
     } finally {
+      warn.mockRestore();
       vi.unstubAllGlobals();
     }
   });

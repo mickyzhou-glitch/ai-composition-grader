@@ -74,6 +74,7 @@ const report: ParagraphEvaluationReport = {
 };
 
 const job: CloudAnalysisPipelineJob = {
+  attempt: 0,
   id: "job-1",
   reviewId: "review-1",
   ownerId: "owner-1",

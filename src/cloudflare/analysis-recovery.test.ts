@@ -5,7 +5,9 @@ import { initializeSchema } from "../db/init";
 import { D1AnalysisJobs, MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS, MAX_CLOUD_ANALYSIS_RUN_MS, STAGE_LEASE_MS } from "./d1-analysis-jobs";
 import { D1OcrCheckpointRepository } from "./d1-ocr-checkpoint";
 import { CompositionReviewAdapter } from "../ai/composition-review-adapter";
-import worker, { savePipelineResult } from "../../worker/index";
+import { d1Shim } from "../../test/d1-sqlite-shim";
+import { VisionOcrAdapter } from "../ai/vision-ocr-adapter";
+import worker, { savePipelineResult, saveUnreadableResult } from "../../worker/index";
 
 const NOW = 1_790_000_000_000;
 const TIMEOUT = MAX_CLOUD_ANALYSIS_RUN_MS;
@@ -21,23 +23,7 @@ function fixture() {
   for (const owner of ["owner-1", "owner-2"]) {
     sqlite.prepare("INSERT INTO users VALUES (?, ?, 'hash', 'teacher', 0, NULL, 1, 1)").run(owner, owner);
   }
-  function prepare(sql: string) {
-    const statement = sqlite.prepare(sql);
-    let args: unknown[] = [];
-    return {
-      bind(...bindings: unknown[]) { args = bindings; return this; },
-      async first() { return statement.get(...args) ?? null; },
-      async all() { return { results: statement.all(...args) }; },
-      execute() { return { meta: { changes: statement.run(...args).changes } }; },
-      async run() { return this.execute(); },
-    };
-  }
-  const database = {
-    prepare,
-    async batch(statements: Array<ReturnType<typeof prepare>>) {
-      return sqlite.transaction(() => statements.map((statement) => statement.execute()))();
-    },
-  } as unknown as D1Database;
+  const database = d1Shim(sqlite);
   function seed(id: string, options: { owner?: string; status?: string; startedAt?: number | null; createdAt?: number } = {}) {
     const owner = options.owner ?? "owner-1";
     const status = options.status ?? "running";
@@ -110,7 +96,7 @@ describe("abandoned cloud analysis recovery", () => {
     const ack = vi.fn();
     const retry = vi.fn();
     await worker.queue({ messages: [{ body: { jobId: "job-healthy" }, ack, retry }] } as never, { DB: f.database } as never);
-    expect(retry).toHaveBeenCalledWith({ delaySeconds: 60 });
+    expect(retry).toHaveBeenCalledWith({ delaySeconds: 30 });
     expect(ack).not.toHaveBeenCalled();
     expect(f.job("healthy").status).toBe("running");
   });
@@ -145,9 +131,20 @@ describe("abandoned cloud analysis recovery", () => {
     expect(f.review("stale")).toEqual(before);
   });
 
-  it("a normal content-only analysis still saves its report and successful job state together", async () => {
+  it.each(["content_only", "full"] as const)("completes a %s delivery including a reclaimed reading_images job", async (mode) => {
     f.seed("fresh", { status: "queued", startedAt: null, createdAt: NOW });
-    f.sqlite.prepare("UPDATE analysis_jobs SET mode = 'content_only' WHERE id = 'job-fresh'").run();
+    const vision = vi.spyOn(VisionOcrAdapter.prototype, "recognize").mockResolvedValue(recognized);
+    if (mode === "full") {
+      f.sqlite.exec(`UPDATE review_images SET original_path = 'images/sample.jpg';
+        UPDATE analysis_jobs SET status = 'running', progress_stage = 'reading_images',
+        started_at = ${NOW - 90_000}, lease_expires_at = ${NOW}`);
+      const retry = vi.fn();
+      await worker.queue({ messages: [{ body: { jobId: "job-fresh" }, retry, ack: vi.fn() }] } as never, { DB: f.database } as never);
+      expect(retry).toHaveBeenCalledOnce();
+      expect(f.job("fresh")).toMatchObject({ status: "queued", attempt: 1, mode, error_code: "QUEUE_PENDING" });
+    } else {
+      f.sqlite.exec("UPDATE analysis_jobs SET mode = 'content_only'");
+    }
     const diagnostic = { finding: "观察具体", action: "保留细节" };
     const report: Awaited<ReturnType<CompositionReviewAdapter["analyzeText"]>>["report"] = {
       version: 2 as const, themeFit: "fits" as const, themeReason: "切题", personalizedComment: "真实",
@@ -159,11 +156,19 @@ describe("abandoned cloud analysis recovery", () => {
     vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockResolvedValue({ report, annotationAnchors: [] });
     await new D1OcrCheckpointRepository(f.database).saveRecognized("owner-1", "fresh", 1, recognized);
     const ack = vi.fn();
-    await worker.queue({ messages: [{ body: { jobId: "job-fresh" }, ack, retry: vi.fn() }] } as never, { DB: f.database } as never);
+    const env = { DB: f.database, FILES: { get: async () => ({ size: 1, arrayBuffer: async () => new ArrayBuffer(1) }) } };
+    const deliver = () => worker.queue({ messages: [{ body: { jobId: "job-fresh" }, ack, retry: vi.fn() }] } as never, env as never);
+    await deliver();
+    await deliver();
+    expect(vision).toHaveBeenCalledTimes(mode === "full" ? 1 : 0);
+    expect(CompositionReviewAdapter.prototype.analyzeText).toHaveBeenCalledOnce();
+    expect(CompositionReviewAdapter.prototype.analyzeText).toHaveBeenCalledWith(expect.objectContaining({
+      deadlineMs: NOW + 14 * 60_000 - (mode === "full" ? 90_000 : 0),
+    }));
     expect(f.job("fresh").status).toBe("succeeded");
     expect(f.review("fresh")).toMatchObject({ status: "ready_for_review", analysis_run_id: null, revision: 6 });
     expect(JSON.parse(String(f.review("fresh").report))).toEqual(report);
-    expect(ack).toHaveBeenCalledOnce();
+    expect(ack).toHaveBeenCalledTimes(2);
   });
 
   it("late OCR and report responses from the expired job cannot overwrite a retry", async () => {
@@ -171,10 +176,10 @@ describe("abandoned cloud analysis recovery", () => {
     await new D1AnalysisJobs(f.database).enqueue("owner-1", "stale");
     const before = f.review("stale");
     await expect(new D1OcrCheckpointRepository(f.database).saveRecognized(
-      "owner-1", "stale", 1, recognized, "job-stale",
+      "owner-1", "stale", 1, recognized, { id: "job-stale", attempt: 0 },
     )).rejects.toMatchObject({ code: "IMAGE_REVISION_CONFLICT" });
     await expect(savePipelineResult(f.database, {
-      id: "job-stale", ownerId: "owner-1", reviewId: "stale", mode: "full", imageRevision: 1, config: config as never,
+      id: "job-stale", attempt: 0, ownerId: "owner-1", reviewId: "stale", mode: "full", imageRevision: 1, config: config as never,
     }, { report: { overwritten: true }, annotations: [], ocrRevision: 2 })).rejects.toMatchObject({ code: "ANALYSIS_CONFLICT" });
     expect(f.review("stale")).toEqual(before);
   });
@@ -186,8 +191,112 @@ describe("abandoned cloud analysis recovery", () => {
     f.sqlite.prepare("UPDATE analysis_jobs SET lease_expires_at = ? WHERE id = 'job-lease-healthy'").run(NOW + STAGE_LEASE_MS);
 
     await worker.scheduled({} as ScheduledController, { DB: f.database } as never);
-    expect(f.job("lease-expired")).toMatchObject({ status: "failed", error_code: "ANALYSIS_TIMEOUT", lease_expires_at: null });
+    expect(f.job("lease-expired")).toMatchObject({ status: "queued", attempt: 1, error_code: "QUEUE_PENDING", lease_expires_at: null });
+    const sendBatch = vi.fn();
+    await worker.scheduled({ scheduledTime: 60_000 } as ScheduledController, { DB: f.database, ANALYSIS_QUEUE: { sendBatch } } as never);
+    expect(sendBatch).toHaveBeenCalledWith([{ body: { jobId: "job-lease-expired" } }]);
+    expect(f.job("lease-expired").error_code).toBeNull();
+    f.sqlite.prepare("UPDATE analysis_jobs SET status = 'running', lease_expires_at = ? WHERE attempt = 1").run(NOW);
+    await new D1AnalysisJobs(f.database).latest("owner-1", "lease-expired");
+    expect(f.job("lease-expired")).toMatchObject({ status: "failed", attempt: 1, error_code: "ANALYSIS_TIMEOUT" });
     expect(f.review("lease-expired")).toMatchObject({ status: "failed", analysis_run_id: null });
     expect(f.job("lease-healthy").status).toBe("running");
+  });
+
+  it.each(["saved", "previous", "wrong revision", "invalid"] as const)("only reuses this run's committed v2 OCR (%s)", async (kind) => {
+    f.seed("ocr", { startedAt: NOW - 90_000 });
+    f.sqlite.exec(`UPDATE analysis_jobs SET lease_expires_at = ${NOW}, progress_stage = 'saving_ocr'`);
+    const repo = new D1OcrCheckpointRepository(f.database);
+    await repo.saveRecognized("owner-1", "ocr", 1, recognized, kind === "previous" ? undefined : { id: "job-ocr", attempt: 0 });
+    if (kind === "wrong revision") f.sqlite.exec("UPDATE reviews SET image_revision = 2");
+    if (kind === "invalid") f.sqlite.exec(`UPDATE reviews SET ocr_checkpoint = '{"version":2,"sourceRevision":1}'`);
+    const jobs = new D1AnalysisJobs(f.database);
+    await Promise.all([jobs.latest("owner-1", "ocr"), jobs.recoverExpired()]);
+    expect(f.job("ocr")).toMatchObject({ status: "queued", attempt: 1, mode: kind === "saved" ? "content_only" : "full" });
+    expect(f.review("ocr").analysis_run_id).toBe("job-ocr");
+  });
+
+  it("does not restart the 14-minute AI budget when recovering or waiting to reclaim", async () => {
+    f.seed("expired", { startedAt: NOW - 14 * 60_000 });
+    f.seed("waiting", { startedAt: NOW - 14 * 60_000 + 1 });
+    f.sqlite.exec(`UPDATE analysis_jobs SET lease_expires_at = ${NOW}`);
+    const jobs = new D1AnalysisJobs(f.database);
+    await jobs.recoverExpired();
+    expect(f.job("expired")).toMatchObject({ status: "failed", error_code: "ANALYSIS_TIMEOUT" });
+    expect(f.job("waiting")).toMatchObject({ status: "queued", attempt: 1 });
+    vi.mocked(Date.now).mockReturnValue(NOW + 1);
+    const ack = vi.fn();
+    await worker.queue({ messages: [{ body: { jobId: "job-waiting" }, ack, retry: vi.fn() }] } as never, { DB: f.database } as never);
+    expect(f.job("waiting")).toMatchObject({ status: "failed", error_code: "ANALYSIS_TIMEOUT" });
+    expect(ack).toHaveBeenCalledOnce();
+  });
+
+  it("does not consume a renewed lease between the recovery scan and the CAS", async () => {
+    f.seed("renewed", { startedAt: NOW - 90_000 });
+    f.sqlite.exec(`UPDATE analysis_jobs SET lease_expires_at = ${NOW}`);
+    const batch = f.database.batch.bind(f.database);
+    vi.spyOn(f.database, "batch").mockImplementationOnce((statements) => {
+      f.sqlite.exec(`UPDATE analysis_jobs SET lease_expires_at = ${NOW + 90_000}`);
+      return batch(statements);
+    });
+    expect(await new D1AnalysisJobs(f.database).recoverExpired()).toBe(0);
+    expect(f.job("renewed")).toMatchObject({ status: "running", attempt: 0, lease_expires_at: NOW + 90_000 });
+  });
+
+  it("keeps the retry marker across a delayed original send and a failed cron dispatch", async () => {
+    f.seed("pending", { startedAt: NOW - 90_000 });
+    f.sqlite.exec(`UPDATE analysis_jobs SET lease_expires_at = ${NOW}, progress_stage = 'reading_images'`);
+    const jobs = new D1AnalysisJobs(f.database);
+    await jobs.dispatchQueued(["job-pending"], () => jobs.latest("owner-1", "pending"));
+    const sendBatch = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(undefined);
+    await expect(jobs.dispatchPendingQueue({ sendBatch })).rejects.toThrow("offline");
+    expect(f.job("pending")).toMatchObject({ status: "queued", attempt: 1, error_code: "QUEUE_PENDING" });
+    expect(await jobs.dispatchPendingQueue({ sendBatch })).toBe(1);
+    expect(f.job("pending").error_code).toBeNull();
+  });
+
+  it("an uncertain claim cannot fail another consumer running the same attempt", async () => {
+    f.seed("claim", { status: "queued", startedAt: null, createdAt: NOW });
+    const prepare = f.database.prepare.bind(f.database);
+    vi.spyOn(f.database, "prepare").mockImplementation((sql) => {
+      if (sql.includes("UPDATE analysis_jobs SET status = 'running'")) {
+        f.sqlite.exec("UPDATE analysis_jobs SET status = 'running'");
+        throw new Error("claim unavailable");
+      }
+      return prepare(sql);
+    });
+    const deliver = worker.queue({ messages: [{ body: { jobId: "job-claim" }, ack: vi.fn(), retry: vi.fn() }] } as never, { DB: f.database } as never);
+    await expect(deliver).rejects.toThrow("claim unavailable");
+    expect(f.job("claim").status).toBe("running");
+    expect(f.review("claim").status).toBe("analyzing");
+  });
+
+  it("fences late heartbeat, stage, OCR, report, unreadable and failure writes after takeover", async () => {
+    vi.useFakeTimers({ now: NOW });
+    try {
+      f.seed("race", { status: "queued", createdAt: NOW, startedAt: null });
+      f.sqlite.exec("UPDATE reviews SET report = NULL; UPDATE analysis_jobs SET mode = 'content_only'");
+      const repo = new D1OcrCheckpointRepository(f.database);
+      const checkpoint = await repo.saveRecognized("owner-1", "race", 1, recognized);
+      const deferred = Promise.withResolvers<Awaited<ReturnType<CompositionReviewAdapter["analyzeText"]>>>();
+      const analyze = vi.spyOn(CompositionReviewAdapter.prototype, "analyzeText").mockReturnValue(deferred.promise);
+      const pending = worker.queue({ messages: [{ body: { jobId: "job-race" }, ack: vi.fn(), retry: vi.fn() }] } as never, { DB: f.database } as never);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(analyze).toHaveBeenCalledOnce();
+      await new D1AnalysisJobs(f.database).recoverExpired(NOW + 90_000);
+      expect(f.job("race")).toMatchObject({ status: "queued", attempt: 1 });
+      f.sqlite.exec(`UPDATE analysis_jobs SET status = 'running', progress_stage = 'reading_images', lease_expires_at = ${NOW + 180_000}`);
+      const before = [f.job("race"), f.review("race")];
+      const old = { id: "job-race", attempt: 0, ownerId: "owner-1", reviewId: "race", mode: "full" as const, imageRevision: 1, config: config as never };
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(repo.saveRecognized(old.ownerId, old.reviewId, 1, recognized, old)).rejects.toMatchObject({ code: "IMAGE_REVISION_CONFLICT" });
+      await expect(saveUnreadableResult(f.database, old, checkpoint.ocrRevision)).rejects.toMatchObject({ code: "ANALYSIS_CONFLICT" });
+      await expect(savePipelineResult(f.database, old, { report: {}, annotations: [], ocrRevision: checkpoint.ocrRevision })).rejects.toMatchObject({ code: "ANALYSIS_CONFLICT" });
+      deferred.resolve({ report: {} as never, annotationAnchors: [] });
+      await pending;
+      expect([f.job("race"), f.review("race")]).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

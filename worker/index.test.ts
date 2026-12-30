@@ -943,7 +943,7 @@ describe("Cloudflare Worker", () => {
     } as unknown as D1Database;
 
     await savePipelineResult(database, {
-      id: "job-1",
+      attempt: 0, id: "job-1",
       reviewId: "review-1",
       ownerId: "owner-1",
       mode: "full",
@@ -973,7 +973,7 @@ describe("Cloudflare Worker", () => {
     } as unknown as D1Database;
 
     await expect(savePipelineResult(database, {
-      id: "job-1", reviewId: "review-1", ownerId: "owner-1", mode: "full",
+      attempt: 0, id: "job-1", reviewId: "review-1", ownerId: "owner-1", mode: "full",
       imageRevision: 4, config: {} as never,
     }, { report: {}, annotations: [], ocrRevision: 2 }))
       .rejects.toMatchObject({ code: "ANALYSIS_CONFLICT" });
@@ -995,7 +995,7 @@ describe("Cloudflare Worker", () => {
     } as unknown as D1Database;
 
     await saveUnreadableResult(database, {
-      id: "job-1", reviewId: "review-1", ownerId: "owner-1", mode: "full",
+      attempt: 0, id: "job-1", reviewId: "review-1", ownerId: "owner-1", mode: "full",
       imageRevision: 4, config: {} as never,
     }, 2);
 
@@ -1089,13 +1089,13 @@ describe("Cloudflare Worker", () => {
           throw new Error(`Unexpected all query: ${sql}`);
         },
         async run() {
-          return { success: true };
+          return { success: true, meta: { changes: 1 } };
         },
       };
       prepared.push(statement);
       return statement;
     });
-    const batch = vi.fn(async (statements: unknown[]) => statements);
+    const batch = vi.fn(async (statements: unknown[]) => statements.map(() => ({ meta: { changes: 1 } })));
     const ack = vi.fn();
 
     await worker.queue({
@@ -2185,8 +2185,8 @@ describe("Cloudflare Worker", () => {
       expect(retryEarly).toHaveBeenCalledOnce();
       expect(analyzeSpy).toHaveBeenCalledTimes(1);
 
-      // 耗尽重试上限（attempt=2）且退避到期后仍 429 -> 跳过识图直接跑正文，失败后原子落库 failed 并 ack
-      sqlite.prepare("UPDATE analysis_jobs SET attempt = 2, available_at = ? WHERE id = 'job-transient'").run(Date.now() - 1);
+      // 耗尽共享重试上限（attempt=1）且退避到期后仍 429 -> 跳过识图直接跑正文，失败后原子落库 failed 并 ack
+      sqlite.prepare("UPDATE analysis_jobs SET available_at = ? WHERE id = 'job-transient'").run(Date.now() - 1);
       const ackExhausted = vi.fn();
       const retryExhausted = vi.fn();
       await worker.queue(
@@ -2262,8 +2262,11 @@ describe("Cloudflare Worker", () => {
         { DB: db, CONTENT_AI_API_KEY: "c-secret" } as never,
       );
 
-      // 推进 9 分钟（每 2 分钟触发一次心跳续租），第 9 分钟执行 recoverExpired 绝不能把仍在运行的任务标为超时
-      await vi.advanceTimersByTimeAsync(9 * 60_000);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(sqlite.prepare("SELECT lease_expires_at FROM analysis_jobs").get()).toEqual({ lease_expires_at: baseNow + 90_000 });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sqlite.prepare("SELECT lease_expires_at FROM analysis_jobs").get()).toEqual({ lease_expires_at: baseNow + 120_000 });
+      await vi.advanceTimersByTimeAsync(9 * 60_000 - 30_000);
       const recoveredAt9m = await new D1AnalysisJobs(db).recoverExpired(Date.now());
       expect(recoveredAt9m).toBe(0);
       expect(sqlite.prepare("SELECT status FROM analysis_jobs WHERE id = 'job-hb'").get()).toEqual({ status: "running" });

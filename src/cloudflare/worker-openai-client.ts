@@ -27,20 +27,23 @@ export async function readBoundedJson(response: Response, maxBytes = MAX_ERROR_B
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        return undefined;
-      }
-      chunks.push(value);
+  for (;;) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch (error) {
+      // Error payloads are best-effort: never mask the actual HTTP status.
+      if (!response.ok) return undefined;
+      if (isAbortOrTimeoutError(error)) throw error;
+      throw new TransientStreamError("AI upstream JSON stream interrupted");
     }
-  } catch {
-    return undefined;
+    if (chunk.done) break;
+    total += chunk.value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(chunk.value);
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -110,6 +113,11 @@ function retryDelayMs(response: Response | null, attempt: number, timeoutMs: num
     }
   }
   return Math.min(MAX_RETRY_DELAY_MS, DEFAULT_RETRY_DELAY_MS * (attempt + 1));
+}
+
+function isAbortOrTimeoutError(error: unknown): boolean {
+  return !!error && typeof error === "object" && "name" in error
+    && (error.name === "TimeoutError" || error.name === "AbortError");
 }
 
 function isTransientFetchFailure(error: unknown): boolean {
@@ -517,9 +525,10 @@ async function readSseChatCompletion(
  * headers immediately instead of hitting Cloudflare's ~100-120s HTTP 524 wall.
  */
 export const createWorkerOpenAIClient: OpenAIClientFactory = (options) => createClient(options, false);
-export const createQueueOpenAIClient: OpenAIClientFactory = (options) => createClient(options, true);
+export const createQueueOpenAIClient = (options: OpenAIClientOptions, ownership?: AbortSignal) =>
+  createClient(options, true, ownership);
 
-const createClient = (options: OpenAIClientOptions, queue: boolean): OpenAICompatibleClient => ({
+const createClient = (options: OpenAIClientOptions, queue: boolean, ownership?: AbortSignal): OpenAICompatibleClient => ({
   chat: {
     completions: {
       async create(input: unknown) {
@@ -540,15 +549,13 @@ const createClient = (options: OpenAIClientOptions, queue: boolean): OpenAICompa
         // 所有 HTTP 重试、流式降级与退避共用本次调用的截止时间。
         const start = Date.now();
         const end = Math.min(start + options.timeout, options.deadlineMs ?? Infinity);
-        const expired = () => new DOMException("AI request deadline exceeded", "TimeoutError");
+        const expired = () => ownership?.aborted
+          ? new DOMException("Analysis no longer owned", "AbortError")
+          : new DOMException("AI request deadline exceeded", "TimeoutError");
         if (end <= start) throw expired();
-        const signal = AbortSignal.timeout(end - start);
+        const timeout = AbortSignal.timeout(end - start);
+        const signal = ownership ? AbortSignal.any([ownership, timeout]) : timeout;
         let lastRetryableUpstreamError: unknown;
-        const isAbortOrTimeoutError = (error: unknown) => {
-          if (!error || typeof error !== "object") return false;
-          const name = "name" in error ? String(error.name) : "";
-          return name === "TimeoutError" || name === "AbortError";
-        };
         const isRetryableUpstreamStatusError = (error: unknown): boolean => {
           if (!error || typeof error !== "object") return false;
           const status = "status" in error ? (error as { status?: unknown }).status : undefined;
@@ -606,7 +613,10 @@ const createClient = (options: OpenAIClientOptions, queue: boolean): OpenAICompa
           if (!response.ok && attempt < maxRetries && RETRYABLE_UPSTREAM_STATUSES.has(response.status)) {
             const upstreamError = await buildUpstreamError(response);
             await waitForRetry(response, attempt, upstreamError);
-            if (flashJson && response.status === 524) useStream = true;
+            if (flashJson && !useStream && response.status === 524) {
+              console.warn(JSON.stringify({ event: "analysis_flash_sse_fallback", status: 524, retry: attempt + 1 }));
+              useStream = true;
+            }
             continue;
           }
 
@@ -634,23 +644,26 @@ const createClient = (options: OpenAIClientOptions, queue: boolean): OpenAICompa
           }
 
           const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-          if (contentType.includes("text/event-stream")) {
-            try {
+          const isSse = contentType.includes("text/event-stream");
+          let payload: unknown;
+          try {
+            if (isSse) {
               return await readSseChatCompletion(response, options.apiKey);
-            } catch (error) {
-              if (isAbortOrTimeoutError(error) || signal.aborted) {
-                throw lastRetryableUpstreamError ?? (isAbortOrTimeoutError(error) ? error : expired());
-              }
-              const isRetryableStatus = isRetryableUpstreamStatusError(error);
-              if (attempt < maxRetries && (isTransientFetchFailure(error) || isRetryableStatus)) {
-                await waitForRetry(null, attempt, error);
-                continue;
-              }
-              throw error;
             }
+            payload = flashJson ? await readBoundedJson(response, MAX_FLASH_JSON_BYTES) : await responsePayload(response);
+          } catch (error) {
+            if (isAbortOrTimeoutError(error) || signal.aborted) {
+              throw lastRetryableUpstreamError ?? (isAbortOrTimeoutError(error) ? error : expired());
+            }
+            const retryable = isSse
+              ? isTransientFetchFailure(error) || isRetryableUpstreamStatusError(error)
+              : error instanceof TransientStreamError;
+            if (attempt < maxRetries && retryable) {
+              await waitForRetry(isSse ? null : response, attempt, error);
+              continue;
+            }
+            throw error;
           }
-
-          const payload = flashJson ? await readBoundedJson(response, MAX_FLASH_JSON_BYTES) : await responsePayload(response);
           if (typeof payload !== "object" || payload === null || !("choices" in payload) || !Array.isArray(payload.choices)) {
             if (signal.aborted) throw lastRetryableUpstreamError ?? expired();
             throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });

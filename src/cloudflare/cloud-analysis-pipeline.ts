@@ -16,6 +16,7 @@ export type CloudAnalysisProgressStage =
   | "saving_result";
 
 export interface CloudAnalysisPipelineJob {
+  attempt: number;
   id: string;
   reviewId: string;
   ownerId: string;

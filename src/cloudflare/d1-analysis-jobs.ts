@@ -11,9 +11,12 @@ import type { AnalysisJobMode } from "./cloud-analysis-pipeline";
 // Allow recovery one extra minute beyond the 15-minute consumer limit.
 // The consumer has a separate, shorter deadline for upstream calls.
 export const MAX_CLOUD_ANALYSIS_RUN_MS = 16 * 60_000;
+export const ANALYSIS_AI_BUDGET_MS = 14 * 60_000;
 /** Per-stage lease renewed on stage transitions and periodic heartbeats so crashed isolates recover faster than 16 minutes without killing long content runs. */
-export const STAGE_LEASE_MS = 8 * 60_000;
-export const STAGE_HEARTBEAT_INTERVAL_MS = 2 * 60_000;
+export const STAGE_LEASE_MS = 90_000;
+export const STAGE_HEARTBEAT_INTERVAL_MS = 30_000;
+// Platform loss and upstream retries share a single extra execution.
+export const MAX_ANALYSIS_RETRIES = 1;
 // A healthy batch of essays can wait in the queue while earlier essays finish.
 // Only recover queued jobs that have been waiting far past normal batch latency
 // (e.g. a dropped or never-dispatched queue message).
@@ -27,6 +30,7 @@ const statuses = new Set(["queued", "running", "succeeded", "failed", "canceled"
 interface JobRow {
   id: string;
   review_id: string;
+  attempt?: number;
   mode?: string;
   status: string;
   progress_stage: string;
@@ -82,23 +86,58 @@ export class D1AnalysisJobs {
     now = Date.now(),
     scope?: { ownerId: string; reviewId: string },
   ): Promise<number> {
+    const scoped = scope ? "AND analysis_jobs.owner_id = ? AND analysis_jobs.review_id = ?" : "";
+    const scopeArgs = scope ? [scope.ownerId, scope.reviewId] : [];
+    const owned = `reviews.id = analysis_jobs.review_id AND reviews.owner_id = analysis_jobs.owner_id
+      AND reviews.analysis_run_id = analysis_jobs.id AND reviews.status = 'analyzing'
+      AND reviews.deleting_at IS NULL`;
+    const budgetCutoff = now - ANALYSIS_AI_BUDGET_MS;
+    const firstStart = "COALESCE(analysis_jobs.started_at, analysis_jobs.created_at)";
+    const recoverable = `analysis_jobs.status = 'running' AND analysis_jobs.attempt < ${MAX_ANALYSIS_RETRIES}
+      AND analysis_jobs.lease_expires_at <= ? AND ${firstStart} > ?`;
+    // Bound checkpoint parsing per cron tick. Jobs outside this page stay eligible
+    // for the next tick, never falling through to the terminal timeout sweep.
+    const { results } = await this.database.prepare(`
+      SELECT analysis_jobs.id, attempt, lease_expires_at, progress_stage, image_revision, ocr_revision_cached,
+        CASE WHEN progress_stage IN ('generating_review','mapping_annotations','validating_result','saving_result')
+          THEN ocr_checkpoint END AS checkpoint
+      FROM analysis_jobs JOIN reviews ON ${owned}
+      WHERE ${recoverable} ${scoped}
+      ORDER BY lease_expires_at, analysis_jobs.id LIMIT 10
+    `).bind(now, budgetCutoff, ...scopeArgs).all<{
+      id: string; attempt: number; lease_expires_at: number; progress_stage: string;
+      image_revision: number; ocr_revision_cached: number | null; checkpoint: string | null;
+    }>();
+    const retries = results.map((row) => {
+      const ocr = parseOcr(row.checkpoint);
+      const reuse = ocr?.version === 2 && ocr.sourceRevision === row.image_revision
+        && ocr.ocrRevision === row.ocr_revision_cached;
+      return this.database.prepare(`
+        UPDATE analysis_jobs SET status = 'queued', progress_stage = 'queued', attempt = attempt + 1,
+          available_at = ?, started_at = ${firstStart}, lease_expires_at = NULL, error_code = ?,
+          mode = CASE WHEN ? THEN 'content_only' ELSE mode END
+        WHERE id = ? AND ${recoverable} AND attempt = ? AND lease_expires_at = ? AND progress_stage = ?
+          AND EXISTS (SELECT 1 FROM reviews WHERE ${owned} AND image_revision = ? AND ocr_revision_cached IS ?)
+      `).bind(now, PENDING_QUEUE_DISPATCH_CODE, Number(reuse), row.id, now, budgetCutoff, row.attempt,
+        row.lease_expires_at, row.progress_stage, row.image_revision, row.ocr_revision_cached);
+    });
     const expired = `(
         (analysis_jobs.status = 'running' AND (
-          (analysis_jobs.lease_expires_at IS NOT NULL AND analysis_jobs.lease_expires_at <= ?)
-          OR COALESCE(analysis_jobs.started_at, analysis_jobs.created_at) <= ?
+          (analysis_jobs.lease_expires_at <= ? AND (analysis_jobs.attempt >= ${MAX_ANALYSIS_RETRIES}
+            OR ${firstStart} <= ? OR NOT EXISTS (SELECT 1 FROM reviews WHERE ${owned})))
+          OR ${firstStart} <= ?
         ))
-        OR (analysis_jobs.status = 'queued' AND COALESCE(analysis_jobs.available_at, analysis_jobs.created_at) <= ?)
-      )
-      ${scope ? "AND analysis_jobs.owner_id = ? AND analysis_jobs.review_id = ?" : ""}`;
-    const bindings = [
-      now,
-      now - MAX_CLOUD_ANALYSIS_RUN_MS,
-      now - MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS,
-      ...(scope ? [scope.ownerId, scope.reviewId] : []),
-    ];
+        OR (analysis_jobs.status = 'queued' AND (
+          COALESCE(analysis_jobs.available_at, analysis_jobs.created_at) <= ?
+          OR (analysis_jobs.attempt > 0 AND analysis_jobs.started_at <= ?)
+        ))
+      ) ${scoped}`;
+    const bindings = [now, budgetCutoff, now - MAX_CLOUD_ANALYSIS_RUN_MS,
+      now - MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS, budgetCutoff, ...scopeArgs];
     // D1 batch is atomic. Only release the review still owned by this job;
     // reports, OCR, annotations, and review revisions stay untouched.
-    const results = await this.database.batch([
+    const outcomes = await this.database.batch([
+      ...retries,
       this.database.prepare(`
         UPDATE reviews SET status = 'failed', analysis_run_id = NULL, updated_at = ?,
           summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':failed:' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)) END
@@ -113,7 +152,8 @@ export class D1AnalysisJobs {
           lease_expires_at = NULL, finished_at = ? WHERE ${expired}
       `).bind(now, ...bindings),
     ]);
-    return results[1]?.meta.changes ?? 0;
+    const requeued = outcomes.slice(0, retries.length).reduce((count, row) => count + row.meta.changes, 0);
+    return requeued + (outcomes.at(-1)?.meta.changes ?? 0);
   }
 
   async enqueue(
@@ -245,7 +285,7 @@ export class D1AnalysisJobs {
 
   private async active(ownerId: string, reviewId: string): Promise<ReturnType<typeof view> | null> {
     const query = this.database.prepare(`
-      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, available_at, started_at, lease_expires_at, finished_at
+      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, available_at, attempt, started_at, lease_expires_at, finished_at
       FROM analysis_jobs
       WHERE owner_id = ? AND review_id = ? AND status IN ('queued', 'running')
       ORDER BY created_at DESC, id DESC LIMIT 1
@@ -260,7 +300,7 @@ export class D1AnalysisJobs {
 
   async latest(ownerId: string, reviewId: string): Promise<unknown | null> {
     const query = this.database.prepare(`
-      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, available_at, started_at, lease_expires_at, finished_at FROM analysis_jobs
+      SELECT id, review_id, mode, status, progress_stage, error_code, message, created_at, available_at, attempt, started_at, lease_expires_at, finished_at FROM analysis_jobs
       WHERE owner_id = ? AND review_id = ? ORDER BY created_at DESC, id DESC LIMIT 1
     `).bind(ownerId, reviewId);
     let row = await query.first<JobRow>();
@@ -273,13 +313,19 @@ export class D1AnalysisJobs {
 
   // Leave the durable marker in place through the send. If clearing it fails,
   // redelivery is safe because only one consumer can claim a queued attempt.
-  async dispatchQueued(ids: readonly string[], send: () => Promise<unknown>): Promise<void> {
+  async dispatchQueued(
+    ids: readonly (string | { id: string; attempt: number })[],
+    send: () => Promise<unknown>,
+  ): Promise<void> {
     if (!ids.length) return;
     await send();
-    await this.database.batch(ids.map((id) => this.database.prepare(`
-      UPDATE analysis_jobs SET error_code = NULL
-      WHERE id = ? AND status = 'queued' AND error_code = ?
-    `).bind(id, PENDING_QUEUE_DISPATCH_CODE)));
+    await this.database.batch(ids.map((entry) => {
+      const { id, attempt } = typeof entry === "string" ? { id: entry, attempt: 0 } : entry;
+      return this.database.prepare(`
+        UPDATE analysis_jobs SET error_code = NULL
+        WHERE id = ? AND status = 'queued' AND error_code = ? AND attempt = ?
+      `).bind(id, PENDING_QUEUE_DISPATCH_CODE, attempt);
+    }));
   }
 
   async dispatchPendingQueue(
@@ -287,14 +333,14 @@ export class D1AnalysisJobs {
     limit = 50,
   ): Promise<number> {
     const { results = [] } = await this.database.prepare(`
-      SELECT id FROM analysis_jobs
-      WHERE status = 'queued' AND error_code = ? AND created_at <= ?
+      SELECT id, attempt FROM analysis_jobs
+      WHERE status = 'queued' AND error_code = ? AND (attempt > 0 OR created_at <= ?) AND available_at <= ?
       ORDER BY created_at ASC, id ASC
       LIMIT ?
-    `).bind(PENDING_QUEUE_DISPATCH_CODE, Date.now() - 60_000, limit).all<{ id: string }>();
+    `).bind(PENDING_QUEUE_DISPATCH_CODE, Date.now() - 60_000, Date.now(), limit).all<{ id: string; attempt: number }>();
     for (let offset = 0; offset < results.length; offset += QUEUE_SEND_BATCH_MAX) {
-      const chunk = results.slice(offset, offset + QUEUE_SEND_BATCH_MAX).map(({ id }) => id);
-      await this.dispatchQueued(chunk, () => queue.sendBatch(chunk.map((jobId) => ({ body: { jobId } }))));
+      const chunk = results.slice(offset, offset + QUEUE_SEND_BATCH_MAX);
+      await this.dispatchQueued(chunk, () => queue.sendBatch(chunk.map(({ id }) => ({ body: { jobId: id } }))));
     }
     return results.length;
   }
@@ -316,7 +362,8 @@ function isExpired(row: JobRow): boolean {
     return isRunningJobExpired(row, now);
   }
   if (row.status === "queued") {
-    return (row.available_at ?? row.created_at) <= now - MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS;
+    return (row.available_at ?? row.created_at) <= now - MAX_CLOUD_ANALYSIS_QUEUE_WAIT_MS
+      || ((row.attempt ?? 0) > 0 && row.started_at != null && row.started_at <= now - ANALYSIS_AI_BUDGET_MS);
   }
   return false;
 }

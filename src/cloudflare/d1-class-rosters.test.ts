@@ -128,10 +128,10 @@ describe("D1ClassRosters & summaryPage title/roster integration", () => {
             text: "我攥紧稿纸。",
             segments: [{ pageIndex: 0, text: "我攥紧稿纸。", x: 0.1, y: 0.2, width: 0.5, height: 0.1 }],
           }],
-        }, jobId);
+        }, { id: jobId, attempt: 1 });
         await savePipelineResult(
           baseDb,
-          { id: jobId, reviewId: created.id, ownerId: "u1", mode: "full", imageRevision: 1, config: cfg },
+          { id: jobId, attempt: 1, reviewId: created.id, ownerId: "u1", mode: "full", imageRevision: 1, config: cfg },
           { report: sampleReport, annotations: [], ocrRevision: ocr.ocrRevision },
         );
         const ready = sqlite.prepare("SELECT revision FROM reviews WHERE id = ?").get(created.id) as { revision: number };

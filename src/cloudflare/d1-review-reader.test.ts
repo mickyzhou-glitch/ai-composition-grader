@@ -603,8 +603,9 @@ describe("D1ReviewReader", () => {
             text: "老师修正后的第一段。",
             segments: [{ pageIndex: 0, text: "老师修正后的第一段。", x: 0.1, y: 0.2, width: 0.5, height: 0.08 }],
           }],
-        }, jobId);
+        }, { id: jobId, attempt: 1 });
         await savePipelineResult(baseDb, {
+          attempt: 1,
           id: jobId,
           reviewId: created.id,
           ownerId: "u1",
@@ -1049,10 +1050,10 @@ describe("D1ReviewReader", () => {
             text: "老师修正后的第一段。",
             segments: [{ pageIndex: 0, text: "老师修正后的第一段。", x: 0.1, y: 0.2, width: 0.5, height: 0.08 }],
           }],
-        }, jobId);
+        }, { id: jobId, attempt: 1 });
         await savePipelineResult(
           baseDb,
-          { id: jobId, reviewId: created.id, ownerId: "u1", mode: "full", imageRevision: 1, config: longConfig },
+          { id: jobId, attempt: 1, reviewId: created.id, ownerId: "u1", mode: "full", imageRevision: 1, config: longConfig },
           { report: parsedReport, annotations: [], ocrRevision: savedOcr.ocrRevision },
         );
         const readyRow = sqlite.prepare("SELECT revision FROM reviews WHERE id = ?").get(created.id) as { revision: number };
@@ -1211,10 +1212,10 @@ describe("重新分析与旧报告保护", () => {
     const { db, id, ocr, enqueue } = context;
     const initial = await enqueue();
     sqlite.prepare("UPDATE analysis_jobs SET status = 'running', created_at = 1 WHERE id = ?").run(initial);
-    await ocr.saveRecognized("u1", id, 1, recognized, initial);
+    await ocr.saveRecognized("u1", id, 1, recognized, { id: initial, attempt: 0 });
     const report = JSON.parse(paragraphReport);
     await savePipelineResult(db, {
-      id: initial, reviewId: id, ownerId: "u1", mode: "full", imageRevision: 1, config: JSON.parse(config),
+      attempt: 0, id: initial, reviewId: id, ownerId: "u1", mode: "full", imageRevision: 1, config: JSON.parse(config),
     }, { report, annotations: [], ocrRevision: 0 });
     const headers = await sessionHeaders();
     const approveViaApi = (expectedRevision: number, submittedReport = report) =>

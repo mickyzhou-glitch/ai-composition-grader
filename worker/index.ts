@@ -9,7 +9,11 @@ import { D1ReviewReader } from "../src/cloudflare/d1-review-reader";
 import { D1ReviewWriter } from "../src/cloudflare/d1-review-writer";
 import { ClassRosterValidationError, D1ClassRosters } from "../src/cloudflare/d1-class-rosters";
 import { extractReportSummaryFields } from "../src/cloudflare/review-summary-state";
-import { D1AnalysisJobs, InvalidAnalysisInputError, isRunningJobExpired, MAX_CLOUD_ANALYSIS_RUN_MS, STAGE_HEARTBEAT_INTERVAL_MS, STAGE_LEASE_MS } from "../src/cloudflare/d1-analysis-jobs";
+import {
+  ANALYSIS_AI_BUDGET_MS, D1AnalysisJobs, InvalidAnalysisInputError, isRunningJobExpired,
+  MAX_ANALYSIS_RETRIES, MAX_CLOUD_ANALYSIS_RUN_MS, PENDING_QUEUE_DISPATCH_CODE,
+  STAGE_HEARTBEAT_INTERVAL_MS, STAGE_LEASE_MS,
+} from "../src/cloudflare/d1-analysis-jobs";
 import { runCloudMaintenance } from "../src/cloudflare/d1-maintenance";
 import {
   D1Reanalysis,
@@ -254,7 +258,6 @@ async function configuredApiKey(env: WorkerEnv, encryptedApiKey: string | null, 
 
 const AI_CONNECTION_TEST_TIMEOUT_MS = 30_000;
 const MAX_CONNECTION_TEST_ERROR_BYTES = 16_384;
-const MAX_QUEUE_TRANSIENT_RETRIES = 2;
 const RETRYABLE_QUEUE_UPSTREAM_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
 
 function isTransientQueueAiFailure(error: unknown): boolean {
@@ -1490,6 +1493,8 @@ const worker = {
   },
   async scheduled(controller: ScheduledController, env: WorkerEnv): Promise<void> {
     const jobs = new D1AnalysisJobs(env.DB);
+    const recovered = await jobs.recoverExpired();
+    if (recovered > 0) console.info(JSON.stringify({ event: "analysis_timeout_recovery", recovered }));
     if (env.ANALYSIS_QUEUE) {
       try {
         const dispatched = await jobs.dispatchPendingQueue(env.ANALYSIS_QUEUE);
@@ -1502,14 +1507,6 @@ const worker = {
           error: error instanceof Error ? error.message : String(error),
         }));
       }
-    }
-    const recovered = await jobs.recoverExpired();
-    if (recovered > 0) {
-      console.info(JSON.stringify({
-        event: "analysis_timeout_recovery",
-        recovered,
-        reason: `运行超过 ${MAX_CLOUD_ANALYSIS_RUN_MS / 60_000} 分钟仍未结束或长时间滞留队列，已标记为超时`,
-      }));
     }
     const scheduledTime = typeof controller?.scheduledTime === "number" ? controller.scheduledTime : 0;
     const shouldRunMaintenance = scheduledTime === 0 || Math.floor(scheduledTime / 60_000) % 15 === 0;
@@ -1536,8 +1533,6 @@ const worker = {
   async queue(batch: MessageBatch<{ jobId: string }>, env: WorkerEnv): Promise<void> {
     for (const message of batch.messages) {
       const startedAt = Date.now();
-      // 队列执行上限 15 分钟。识图、初稿、复核及返修共享预算，最后一分钟留给校验与写库。
-      const deadlineMs = startedAt + 14 * 60_000;
       const job = await env.DB.prepare(`
         SELECT analysis_jobs.id, analysis_jobs.review_id, analysis_jobs.owner_id,
           analysis_jobs.mode, analysis_jobs.attempt, analysis_jobs.available_at, analysis_jobs.teacher_guidance, analysis_jobs.status,
@@ -1563,34 +1558,51 @@ const worker = {
         report?: string | null;
       }>();
       if (!job) { message.ack(); continue; }
+      const expectedAttempt = job.attempt ?? 0;
+      // Preserve the first invocation's budget through recovery, excluding initial queue wait.
+      const firstStart = expectedAttempt > 0 && job.started_at != null ? Math.min(job.started_at, startedAt) : startedAt;
+      const deadlineMs = firstStart + ANALYSIS_AI_BUDGET_MS;
       if (job.status === "running") {
         if (isRunningJobExpired(job)) {
-          await new D1AnalysisJobs(env.DB).recoverExpired(Date.now(), { ownerId: job.owner_id, reviewId: job.review_id });
-          message.ack();
+          const recovered = await new D1AnalysisJobs(env.DB).recoverExpired(Date.now(), { ownerId: job.owner_id, reviewId: job.review_id });
+          // The durable pending marker also covers lost/exhausted redeliveries.
+          if (recovered && job.lease_expires_at != null && expectedAttempt < MAX_ANALYSIS_RETRIES
+            && (job.started_at ?? job.created_at) + ANALYSIS_AI_BUDGET_MS > Date.now()) {
+            message.retry({ delaySeconds: 1 });
+          } else {
+            message.ack();
+          }
         } else {
           // An interrupted consumer may be redelivered before its deadline.
           // Keep the message available without executing the same job twice.
-          message.retry({ delaySeconds: 60 });
+          message.retry({ delaySeconds: STAGE_HEARTBEAT_INTERVAL_MS / 1_000 });
         }
         continue;
       }
       const nowBeforeClaim = Date.now();
+      if (deadlineMs <= nowBeforeClaim) {
+        await new D1AnalysisJobs(env.DB).recoverExpired(nowBeforeClaim, { ownerId: job.owner_id, reviewId: job.review_id });
+        message.ack();
+        continue;
+      }
       if (typeof job.available_at === "number" && job.available_at > nowBeforeClaim) {
         const waitSeconds = Math.max(1, Math.min(300, Math.ceil((job.available_at - nowBeforeClaim) / 1_000)));
         message.retry({ delaySeconds: waitSeconds });
         continue;
       }
-      const expectedAttempt = Math.max(0, Math.trunc(job.attempt ?? 0));
+      // Until the claim succeeds this delivery has no right to fail the job.
+      const claimNow = Date.now();
+      const hardDeadlineAt = firstStart + MAX_CLOUD_ANALYSIS_RUN_MS;
+      const nextLease = (nowMs = Date.now()) => Math.min(hardDeadlineAt, nowMs + STAGE_LEASE_MS);
+      const claim = await env.DB.prepare(`
+        UPDATE analysis_jobs SET status = 'running', started_at = ?, lease_expires_at = ?, error_code = NULL
+        WHERE id = ? AND status = 'queued' AND COALESCE(attempt, 0) = ? AND COALESCE(available_at, 0) <= ?
+          AND EXISTS (SELECT 1 FROM reviews WHERE id = analysis_jobs.review_id AND owner_id = analysis_jobs.owner_id
+            AND analysis_run_id = analysis_jobs.id AND status = 'analyzing' AND deleting_at IS NULL AND image_revision = ?)
+      `).bind(firstStart, nextLease(claimNow), job.id, expectedAttempt, claimNow, job.image_revision).run();
+      if (claim.meta.changes !== 1) { message.retry({ delaySeconds: STAGE_HEARTBEAT_INTERVAL_MS / 1_000 }); continue; }
       try {
-        const claimNow = Date.now();
-        const hardDeadlineAt = claimNow + MAX_CLOUD_ANALYSIS_RUN_MS;
-        const nextLease = (nowMs = Date.now()) => Math.min(hardDeadlineAt, nowMs + STAGE_LEASE_MS);
-        const claim = await env.DB.prepare(`
-          UPDATE analysis_jobs SET status = 'running', started_at = ?, lease_expires_at = ?, error_code = NULL
-          WHERE id = ? AND status = 'queued' AND COALESCE(attempt, 0) = ? AND COALESCE(available_at, 0) <= ?
-        `).bind(claimNow, nextLease(claimNow), job.id, expectedAttempt, claimNow).run();
-        if (claim.meta.changes !== 1) { message.retry({ delaySeconds: 60 }); continue; }
-        console.info(JSON.stringify({ event: "analysis_started", jobId: job.id }));
+        console.info(JSON.stringify({ event: "analysis_started", jobId: job.id, attempt: expectedAttempt }));
         const settings = createWorkerAiSettingsSource(env, { userId: job.owner_id });
         const contentRouteLogFields = () => {
           const route = settings.getLastContentRoute?.();
@@ -1601,8 +1613,9 @@ const worker = {
             ...(route.profileId ? { contentProfileId: route.profileId } : {}),
           };
         };
-        const vision = new VisionOcrAdapter(settings, { clientFactory: (options) => createQueueOpenAIClient({ ...options, deadlineMs }) });
-        const content = new CompositionReviewAdapter(settings, { clientFactory: createQueueOpenAIClient });
+        const ownership = new AbortController();
+        const vision = new VisionOcrAdapter(settings, { clientFactory: (options) => createQueueOpenAIClient({ ...options, deadlineMs }, ownership.signal) });
+        const content = new CompositionReviewAdapter(settings, { clientFactory: (options) => createQueueOpenAIClient(options, ownership.signal) });
         const ocr = new D1OcrCheckpointRepository(env.DB);
         let previousReport = null;
         if (job.report) {
@@ -1616,6 +1629,7 @@ const worker = {
           }
         }
         const pipelineJob: CloudAnalysisPipelineJob = {
+          attempt: expectedAttempt,
           id: job.id,
           reviewId: job.review_id,
           ownerId: job.owner_id,
@@ -1668,7 +1682,7 @@ const worker = {
           saveRecognized: (ownerId, reviewId, sourceRevision, result) => {
             // 不可读结果不能先落盘，否则旧报告会立即失去对应的识别原文。
             if (job.report && result.pages.some((page) => !page.readable)) throw new Error("OCR_UNREADABLE");
-            return logStep("save_ocr", () => ocr.saveRecognized(ownerId, reviewId, sourceRevision, result, job.id));
+            return logStep("save_ocr", () => ocr.saveRecognized(ownerId, reviewId, sourceRevision, result, pipelineJob));
           },
           analyzeText: (input) => logStep("generate_review", () => content.analyzeText({ ...input, deadlineMs })),
           updateStage: async (jobId, stage) => {
@@ -1693,6 +1707,12 @@ const worker = {
           heartbeatInFlight = env.DB.prepare(
             "UPDATE analysis_jobs SET lease_expires_at = ? WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?",
           ).bind(nextLease(nowMs), job.id, expectedAttempt).run()
+            .then(({ meta }) => {
+              if (meta.changes !== 1) {
+                heartbeatStopped = true;
+                ownership.abort();
+              }
+            })
             .catch(() => undefined)
             .finally(() => { heartbeatInFlight = null; });
         }, STAGE_HEARTBEAT_INTERVAL_MS);
@@ -1706,19 +1726,19 @@ const worker = {
         }
         console.info(JSON.stringify({ event: "analysis_completed", jobId: job.id, elapsedMs: Date.now() - startedAt, ...contentRouteLogFields() }));
       } catch (error) {
+        const delaySeconds = (expectedAttempt + 1) * 30;
+        const nextAvailableAt = Date.now() + delaySeconds * 1_000;
         if (
           isTransientQueueAiFailure(error)
           && typeof message.retry === "function"
-          && expectedAttempt < MAX_QUEUE_TRANSIENT_RETRIES
+          && expectedAttempt < MAX_ANALYSIS_RETRIES
+          && nextAvailableAt < deadlineMs
         ) {
-          const delaySeconds = (expectedAttempt + 1) * 30;
-          const nextAvailableAt = Date.now() + delaySeconds * 1_000;
           const requeue = await env.DB.prepare(`
             UPDATE analysis_jobs
-            SET status = 'queued',
+            SET status = 'queued', error_code = ?,
                 attempt = ?,
                 available_at = ?,
-                started_at = NULL,
                 lease_expires_at = NULL,
                 mode = CASE
                   WHEN progress_stage IN ('generating_review', 'mapping_annotations', 'validating_result', 'saving_result')
@@ -1733,7 +1753,7 @@ const worker = {
                   ELSE mode
                 END
             WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?
-          `).bind(expectedAttempt + 1, nextAvailableAt, job.id, expectedAttempt).run();
+          `).bind(PENDING_QUEUE_DISPATCH_CODE, expectedAttempt + 1, nextAvailableAt, job.id, expectedAttempt).run();
           if ((requeue.meta?.changes ?? 0) === 1) {
             console.warn(JSON.stringify({
               event: "analysis_transient_retry_scheduled",
@@ -1749,11 +1769,22 @@ const worker = {
         const code = analysisFailureCode(error);
         const now = Date.now();
         const detail = sanitizeAnalysisDetail(error instanceof Error ? error.message : "");
-        await env.DB.batch([
-          env.DB.prepare("UPDATE reviews SET status = 'failed', analysis_run_id = NULL, updated_at = ?, summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':failed:' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)) END WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND status = 'analyzing'").bind(now, job.review_id, job.owner_id, job.id),
-          env.DB.prepare("UPDATE analysis_jobs SET status = 'failed', error_code = ?, lease_expires_at = NULL, finished_at = ?, message = CASE WHEN instr(COALESCE(message, ''), ?) = 1 THEN message ELSE ? END WHERE id = ? AND status = 'running' AND COALESCE(attempt, 0) = ?").bind(code, now, ANALYSIS_JOB_METADATA_PREFIX, detail, job.id, expectedAttempt),
+        const failed = await env.DB.batch([
+          env.DB.prepare(`
+            UPDATE reviews SET status = 'failed', analysis_run_id = NULL, updated_at = ?,
+              summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(COALESCE(ocr_revision_cached, -1) AS TEXT) || ':' || CAST(COALESCE(report_ocr_revision, -1) AS TEXT) || ':failed:' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)) END
+            WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND status = 'analyzing'
+              AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = reviews.analysis_run_id AND status = 'running' AND attempt = ?)
+          `).bind(now, job.review_id, job.owner_id, job.id, expectedAttempt),
+          env.DB.prepare(`
+            UPDATE analysis_jobs SET status = 'failed', error_code = ?, lease_expires_at = NULL, finished_at = ?,
+              message = CASE WHEN instr(COALESCE(message, ''), ?) = 1 THEN message ELSE ? END
+            WHERE id = ? AND status = 'running' AND attempt = ?
+          `).bind(code, now, ANALYSIS_JOB_METADATA_PREFIX, detail, job.id, expectedAttempt),
         ]);
-        console.warn(JSON.stringify({ event: "analysis_failed", jobId: job.id, code, elapsedMs: Date.now() - startedAt }));
+        if (failed[1].meta.changes === 1) {
+          console.warn(JSON.stringify({ event: "analysis_failed", jobId: job.id, attempt: expectedAttempt, code, elapsedMs: Date.now() - startedAt }));
+        }
       }
       message.ack();
     }
@@ -1776,9 +1807,9 @@ export async function savePipelineResult(
     SELECT 1 FROM reviews INNER JOIN analysis_jobs ON analysis_jobs.id = ?
     WHERE reviews.id = ? AND reviews.owner_id = ? AND reviews.analysis_run_id IS NULL
       AND reviews.image_revision = ? AND reviews.report_ocr_revision = ?
-      AND analysis_jobs.review_id = reviews.id AND analysis_jobs.status = 'running'
+      AND analysis_jobs.review_id = reviews.id AND analysis_jobs.status = 'running' AND analysis_jobs.attempt = ?
   )`;
-  const savedGuardBindings = [job.id, job.reviewId, job.ownerId, job.imageRevision, result.ocrRevision];
+  const savedGuardBindings = [job.id, job.reviewId, job.ownerId, job.imageRevision, result.ocrRevision, job.attempt];
   const statements = [
     database.prepare(`
       UPDATE reviews SET report = ?, report_ocr_revision = ?, status = 'ready_for_review',
@@ -1788,14 +1819,14 @@ export async function savePipelineResult(
         revision = revision + 1, analysis_run_id = NULL, updated_at = ?
       WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND image_revision = ?
         AND json_extract(ocr_checkpoint, '$.ocrRevision') = ?
-        AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running')
+        AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running' AND attempt = ?)
     `).bind(
       JSON.stringify(result.report), result.ocrRevision,
       summaryFields.grade, summaryFields.isLegacy, summaryFields.diagnosticsJson,
       result.ocrRevision, blockedReason,
       result.ocrRevision, result.ocrRevision,
       now,
-      job.reviewId, job.ownerId, job.id, job.imageRevision, result.ocrRevision, job.id,
+      job.reviewId, job.ownerId, job.id, job.imageRevision, result.ocrRevision, job.id, job.attempt,
     ),
     database.prepare(`DELETE FROM annotations WHERE review_id = ? AND ${savedGuard}`)
       .bind(job.reviewId, ...savedGuardBindings),
@@ -1832,15 +1863,15 @@ export async function saveUnreadableResult(
         analysis_run_id = NULL, updated_at = ?
       WHERE id = ? AND owner_id = ? AND analysis_run_id = ? AND image_revision = ? AND report IS NULL
         AND json_extract(ocr_checkpoint, '$.ocrRevision') = ?
-        AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running')
-    `).bind(ocrRevision, ocrRevision, now, job.reviewId, job.ownerId, job.id, job.imageRevision, ocrRevision, job.id),
+        AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running' AND attempt = ?)
+    `).bind(ocrRevision, ocrRevision, now, job.reviewId, job.ownerId, job.id, job.imageRevision, ocrRevision, job.id, job.attempt),
     database.prepare(`
       UPDATE analysis_jobs SET status = 'succeeded', progress_stage = 'saving_result', lease_expires_at = NULL, finished_at = ?
-      WHERE id = ? AND status = 'running' AND EXISTS (
+      WHERE id = ? AND status = 'running' AND attempt = ? AND EXISTS (
         SELECT 1 FROM reviews WHERE id = ? AND owner_id = ? AND analysis_run_id IS NULL
           AND image_revision = ? AND report IS NULL AND status = 'needs_better_images'
       )
-    `).bind(now, job.id, job.reviewId, job.ownerId, job.imageRevision),
+    `).bind(now, job.id, job.attempt, job.reviewId, job.ownerId, job.imageRevision),
   ]);
   if (outcomes.at(-1)?.meta.changes !== 1) throw new CloudAnalysisConflictError("ANALYSIS_CONFLICT");
 }

@@ -39,7 +39,7 @@ export class D1OcrCheckpointRepository {
     reviewId: string,
     sourceRevision: number,
     result: VisionOcrResult,
-    analysisRunId?: string,
+    run?: { id: string; attempt: number },
   ): Promise<OcrCheckpointV2> {
     const checkpoint = createOcrCheckpointV2({
       sourceRevision,
@@ -53,20 +53,35 @@ export class D1OcrCheckpointRepository {
         COALESCE(CAST(json_extract(ocr_checkpoint, '$.ocrRevision') AS INTEGER), -1)
       ELSE -1 END
     ) + 1)`;
-    const saved = await this.database.prepare(`
+    const unreadable = result.pages.some((page) => !page.readable);
+    const save = this.database.prepare(`
       UPDATE reviews SET ocr_checkpoint = json_set(?, '$.ocrRevision', ${nextRevision}), report_ocr_revision = NULL,
         ocr_revision_cached = ${nextRevision}, export_ready_version = NULL,
         summary_state_key = CASE WHEN summary_state_key IS NULL THEN NULL ELSE (CAST(revision AS TEXT) || ':' || CAST(image_revision AS TEXT) || ':' || CAST(${nextRevision} AS TEXT) || ':-1:' || status || ':' || CAST(COALESCE(teacher_reviewed_at, -1) AS TEXT)) END
       WHERE id = ? AND owner_id = ? AND deleting_at IS NULL AND image_revision = ?
-        ${result.pages.some((page) => !page.readable) ? "AND report IS NULL" : ""}
-        ${analysisRunId === undefined ? "" : `AND analysis_run_id = ? AND EXISTS (
-          SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running'
+        ${unreadable ? "AND report IS NULL" : ""}
+        ${!run ? "" : `AND analysis_run_id = ? AND EXISTS (
+          SELECT 1 FROM analysis_jobs WHERE id = ? AND status = 'running' AND attempt = ?
+            AND review_id = reviews.id AND owner_id = reviews.owner_id
         )`}
       RETURNING ocr_revision_cached
     `).bind(
       JSON.stringify(checkpoint), reviewId, ownerId, sourceRevision,
-      ...(analysisRunId === undefined ? [] : [analysisRunId, analysisRunId]),
-    ).first<{ ocr_revision_cached: number }>();
+      ...(!run ? [] : [run.id, run.id, run.attempt]),
+    );
+    // Commit the post-OCR stage with the checkpoint. A crash between saving
+    // and the next pipeline callback must not make an older OCR look current.
+    type Saved = { ocr_revision_cached: number };
+    const saved = !run ? await save.first<Saved>() : (await this.database.batch<Saved>([
+      save,
+      this.database.prepare(`
+        UPDATE analysis_jobs SET progress_stage = ?
+        WHERE id = ? AND attempt = ? AND status = 'running' AND review_id = ? AND owner_id = ?
+          AND EXISTS (SELECT 1 FROM reviews WHERE id = analysis_jobs.review_id
+            AND owner_id = analysis_jobs.owner_id AND analysis_run_id = analysis_jobs.id
+            AND deleting_at IS NULL AND image_revision = ? ${unreadable ? "AND report IS NULL" : ""})
+      `).bind(unreadable ? "saving_result" : "generating_review", run.id, run.attempt, reviewId, ownerId, sourceRevision),
+    ]))[0].results[0];
     if (!saved) throw new OcrCheckpointError("IMAGE_REVISION_CONFLICT", 409);
     return { ...checkpoint, ocrRevision: saved.ocr_revision_cached };
   }
