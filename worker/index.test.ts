@@ -2076,6 +2076,48 @@ describe("Cloudflare Worker", () => {
     deleteSpy.mockRestore();
   });
 
+  it("Flash 队列重复投递只发一次识图和一次正文请求，两阶段都不逐片解析 SSE", async () => {
+    const { d1Shim, migratedDatabase } = await import("../test/d1-sqlite-shim");
+    const sqlite = migratedDatabase();
+    const block = { text: "合成样本", x: 0.1, y: 0.1, width: 0.7, height: 0.1 };
+    const ocr = {
+      pages: [{ pageIndex: 0, text: block.text, readable: true, warnings: [], blocks: [block] }],
+      paragraphs: [{ paragraphIndex: 0, text: block.text, segments: [{ pageIndex: 0, ...block }] }],
+    };
+    const upstream = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: JSON.stringify(ocr) } }] }))
+      .mockResolvedValue(Response.json({ error: { code: "quota" } }, { status: 402 }));
+    try {
+      sqlite.exec(`
+        INSERT INTO users VALUES ('u', 'u', 'hash', 'teacher', 0, NULL, 1, 1);
+        INSERT INTO settings (role, base_url, model, updated_at) VALUES
+          ('vision', 'https://api.deepseek.com', 'deepseek-flash', 1),
+          ('content', 'https://api.deepseek.com', 'deepseek-flash', 1);
+      `);
+      sqlite.prepare(`INSERT INTO reviews (id, owner_id, status, analysis_run_id, config, created_at, updated_at)
+        VALUES ('r', 'u', 'analyzing', 'j', ?, 1, 1)`).run(JSON.stringify(reviewConfig));
+      sqlite.exec(`
+        INSERT INTO review_images (review_id, page_index, path, position, original_name, mime_type, original_path, annotation_path, ai_path, width, height, rotation, created_at)
+          VALUES ('r', 0, 'images/a.jpg', 0, 'a.jpg', 'image/jpeg', 'images/a.jpg', 'images/a.jpg', 'images/a.jpg', 1080, 1794, 0, 1);
+        INSERT INTO analysis_jobs (id, review_id, owner_id, status, available_at, progress_stage, created_at)
+          VALUES ('j', 'r', 'u', 'queued', 1, 'queued', 1);
+      `);
+      const env = {
+        DB: d1Shim(sqlite), VISION_AI_API_KEY: "fake", CONTENT_AI_API_KEY: "fake",
+        FILES: { get: async () => ({ size: 1, arrayBuffer: async () => new ArrayBuffer(1) }) },
+      };
+      const deliver = () => worker.queue({ messages: [{ body: { jobId: "j" }, ack: vi.fn(), retry: vi.fn() }] } as never, env as never);
+      await Promise.all([deliver(), deliver()]);
+      await deliver();
+      expect(sqlite.prepare("SELECT progress_stage, status, attempt FROM analysis_jobs").get())
+        .toEqual({ progress_stage: "generating_review", status: "failed", attempt: 0 });
+      expect(upstream.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).stream)).toEqual([false, false]);
+    } finally {
+      upstream.mockRestore();
+      sqlite.close();
+    }
+  });
+
   it("队列消费遇到上游瞬时 429 时自动退避重入队（已过识图阶段自动切为 content_only），耗尽重试后才落库 failed", async () => {
     const { CompositionReviewAdapter } = await import("../src/ai/composition-review-adapter");
     const { VisionOcrAdapter } = await import("../src/ai/vision-ocr-adapter");

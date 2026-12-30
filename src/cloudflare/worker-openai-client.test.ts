@@ -1,6 +1,79 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createWorkerOpenAIClient } from "./worker-openai-client";
+import { createQueueOpenAIClient, createWorkerOpenAIClient } from "./worker-openai-client";
+
+describe("队列直连 DeepSeek Flash 的响应开销", () => {
+  const options = { apiKey: "test", baseURL: "https://api.deepseek.com/v1", timeout: 180_000, maxRetries: 1 };
+  const input = { model: "deepseek-flash", response_format: { type: "json_object" }, messages: [] };
+
+  it("识图和内容批改均只读一份带保活空行的 JSON，保留截断标记和原始请求", async () => {
+    const content = JSON.stringify({ text: "合成样本".repeat(2048) });
+    const result = { choices: [{ message: { content }, finish_reason: "length" }] };
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("\n\n" + JSON.stringify(result)));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = createQueueOpenAIClient(options);
+      for (const part of [
+        { type: "image_url", image_url: { url: "data:image/jpeg;base64,AA==" } },
+        { type: "text", text: "合成样本" },
+      ]) {
+        const request = { ...input, messages: [{ role: "user", content: [part] }] };
+        await expect(client.chat.completions.create(request)).resolves.toEqual(result);
+        expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body))).toEqual({ ...request, stream: false });
+        expect(request).not.toHaveProperty("stream");
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("遇 524 只在原重试额度和同一截止时间内切回 SSE，不能再触发 400 降级", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("", { status: 524, headers: { "retry-after": "0" } }))
+      .mockResolvedValueOnce(Response.json({ error: { message: "stream unsupported" } }, { status: 400 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = createQueueOpenAIClient({ ...options, deadlineMs: Date.now() + 10_000 });
+      await expect(client.chat.completions.create(input)).rejects.toMatchObject({ status: 400 });
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).stream)).toEqual([false, true]);
+      expect(fetchMock.mock.calls[0][1]?.signal).toBe(fetchMock.mock.calls[1][1]?.signal);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("拒绝过大的完整 JSON 且不额外请求，重试额度为零时 524 也不会重发", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ choices: [], padding: " ".repeat(2 * 1024 * 1024) }))
+      .mockResolvedValueOnce(new Response("", { status: 524 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await expect(createQueueOpenAIClient(options).chat.completions.create(input))
+        .rejects.toMatchObject({ code: "invalid_response" });
+      await expect(createQueueOpenAIClient({ ...options, maxRetries: 0 }).chat.completions.create(input))
+        .rejects.toMatchObject({ status: 524 });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("兼容网关、其他模型、交互请求和显式流式设置保持原协议", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ choices: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await createQueueOpenAIClient({ ...options, baseURL: "https://api.deepseek.com.example.test" }).chat.completions.create(input);
+      await createQueueOpenAIClient(options).chat.completions.create({ ...input, model: "other" });
+      await createWorkerOpenAIClient(options).chat.completions.create(input);
+      await createQueueOpenAIClient(options).chat.completions.create({ ...input, stream: true });
+      await createQueueOpenAIClient(options).chat.completions.create({ ...input, stream: false });
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).stream)).toEqual([true, true, true, true, false]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("createWorkerOpenAIClient", () => {
   it("HTTP 重试共用一次超时，下一次调用只取剩余任务预算", async () => {

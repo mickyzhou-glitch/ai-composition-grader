@@ -1,5 +1,5 @@
 import { isGeminiBaseUrl, isSafeProviderErrorCode, redactAiSecrets } from "../ai/ai-client-options";
-import type { OpenAIClientFactory, OpenAICompatibleClient } from "../ai/openai-review-adapter";
+import type { OpenAIClientFactory, OpenAIClientOptions, OpenAICompatibleClient } from "../ai/openai-review-adapter";
 import { aiRequestHeaders } from "./ai-request-headers";
 
 function unwrapErrorEntry(payload: unknown): unknown {
@@ -87,6 +87,7 @@ const RETRYABLE_UPSTREAM_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 
 const DEFAULT_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 3_000;
 const MAX_STREAM_CONTENT_CHARS = 2_000_000;
+const MAX_FLASH_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_SSE_BUFFER_CHARS = 524_288;
 const MAX_SSE_EVENT_LINES = 64;
 
@@ -515,7 +516,10 @@ async function readSseChatCompletion(
  * requesting SSE streaming by default so long reasoning runs flush response
  * headers immediately instead of hitting Cloudflare's ~100-120s HTTP 524 wall.
  */
-export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICompatibleClient => ({
+export const createWorkerOpenAIClient: OpenAIClientFactory = (options) => createClient(options, false);
+export const createQueueOpenAIClient: OpenAIClientFactory = (options) => createClient(options, true);
+
+const createClient = (options: OpenAIClientOptions, queue: boolean): OpenAICompatibleClient => ({
   chat: {
     completions: {
       async create(input: unknown) {
@@ -524,7 +528,12 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
         const requestObject = typeof input === "object" && input !== null && !Array.isArray(input)
           ? (input as Record<string, unknown>)
           : null;
-        let useStream = requestObject !== null && requestObject.stream === undefined;
+        // 队列只消费最终结果。直连 Flash 的非流式接口用空行保活，可省去逐 token
+        // 唤醒 Worker 和解析 SSE 的 CPU 开销。其他网关仍依赖 SSE 防止 524。
+        const flashJson = queue && requestObject?.model === "deepseek-flash"
+          && requestObject.stream === undefined
+          && new URL(options.baseURL).origin === "https://api.deepseek.com";
+        let useStream = !flashJson && requestObject !== null && requestObject.stream === undefined;
         let geminiThinkingMode: GeminiThinkingMode = "full";
         const maxRetries = Math.max(0, Math.trunc(options.maxRetries ?? 0));
 
@@ -574,7 +583,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
           const headers = geminiSpec ? geminiSpec.headers : openAiHeaders;
           const body = geminiSpec
             ? geminiSpec.body
-            : JSON.stringify(useStream && requestObject ? { ...requestObject, stream: true } : input);
+            : JSON.stringify((useStream || flashJson) && requestObject ? { ...requestObject, stream: useStream } : input);
           let response: Response;
           try {
             response = await fetch(url, {
@@ -597,6 +606,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
           if (!response.ok && attempt < maxRetries && RETRYABLE_UPSTREAM_STATUSES.has(response.status)) {
             const upstreamError = await buildUpstreamError(response);
             await waitForRetry(response, attempt, upstreamError);
+            if (flashJson && response.status === 524) useStream = true;
             continue;
           }
 
@@ -610,7 +620,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
                 continue;
               }
             }
-            if (useStream && response.status === 400 && isStreamUnsupportedError(payload)) {
+            if (!flashJson && useStream && response.status === 400 && isStreamUnsupportedError(payload)) {
               useStream = false;
               attempt -= 1;
               continue;
@@ -640,7 +650,7 @@ export const createWorkerOpenAIClient: OpenAIClientFactory = (options): OpenAICo
             }
           }
 
-          const payload = await responsePayload(response);
+          const payload = flashJson ? await readBoundedJson(response, MAX_FLASH_JSON_BYTES) : await responsePayload(response);
           if (typeof payload !== "object" || payload === null || !("choices" in payload) || !Array.isArray(payload.choices)) {
             if (signal.aborted) throw lastRetryableUpstreamError ?? expired();
             throw Object.assign(new Error("AI upstream response was invalid"), { code: "invalid_response" });

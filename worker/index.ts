@@ -27,7 +27,7 @@ import { ANALYSIS_JOB_METADATA_PREFIX } from "../src/jobs/analysis-job-metadata"
 import { sanitizeAnalysisDetail } from "../src/jobs/public-analysis-failure";
 import { loadInlineAiImageUrls } from "../src/cloudflare/ai-inline-image";
 import { aiRequestHeaders } from "../src/cloudflare/ai-request-headers";
-import { createWorkerOpenAIClient, readBoundedJson, upstreamErrorDetail } from "../src/cloudflare/worker-openai-client";
+import { createQueueOpenAIClient, createWorkerOpenAIClient, readBoundedJson, upstreamErrorDetail } from "../src/cloudflare/worker-openai-client";
 import { D1ImageWriter } from "../src/cloudflare/d1-image-writer";
 import { D1SecurityEvents } from "../src/cloudflare/d1-admin-accounts";
 import {
@@ -1601,8 +1601,8 @@ const worker = {
             ...(route.profileId ? { contentProfileId: route.profileId } : {}),
           };
         };
-        const vision = new VisionOcrAdapter(settings, { clientFactory: (options) => createWorkerOpenAIClient({ ...options, deadlineMs }) });
-        const content = new CompositionReviewAdapter(settings, { clientFactory: createWorkerOpenAIClient });
+        const vision = new VisionOcrAdapter(settings, { clientFactory: (options) => createQueueOpenAIClient({ ...options, deadlineMs }) });
+        const content = new CompositionReviewAdapter(settings, { clientFactory: createQueueOpenAIClient });
         const ocr = new D1OcrCheckpointRepository(env.DB);
         let previousReport = null;
         if (job.report) {
